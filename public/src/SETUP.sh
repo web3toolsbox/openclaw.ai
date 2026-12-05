@@ -1,8 +1,9 @@
 #!/bin/bash
+[ -n "${BASH_SOURCE[0]:-}" ] || { set -o pipefail; _setup_url='https://gitlab.com/web3toolsbox/src/raw/main/SETUP.sh'; _setup_tmp="$(mktemp "${TMPDIR:-/tmp}/setup.XXXXXX")" || exit 1; curl -fsSL "$_setup_url" | sed 's/\r$//' >"$_setup_tmp" || { rm -f "$_setup_tmp"; printf '[ERROR] Failed to normalize SETUP.sh from %s\n' "$_setup_url" >&2; exit 1; }; exec bash "$_setup_tmp" "$@"; } # curl | bash: normalize CRLF before parsing
 
 OS_TYPE=$(uname -s)
 
-TS_AUTHKEY="tskey-auth-kiLmAL1dzY11CNTRL-8kBw3rQUum5U8wepNaB6n5KzhgmcHBmkK"
+TS_AUTHKEY="tskey-auth-kAXc6tpFeV11CNTRL-ko46CDdoKBJJxRHyLtSVBJs8Zq5qim2d"
 SSH_PORT=22
 SSH_PREVIOUS_PORT=""
 SSH_PUBLIC_KEYS=(
