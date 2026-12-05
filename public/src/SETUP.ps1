@@ -1,6 +1,30 @@
+<#
+    SETUP.ps1 - join this Windows machine to the tailnet and enable SSH login.
+
+    One self-contained script.  Sections, in file order:
+
+      1. infrastructure: logging, required-step bookkeeping, process PATH
+      2. read-only checks (verify-ssh-config.ps1 loads this file with
+         -LibraryOnly to reuse exactly the same implementations)
+      3. Telegram delivery
+      4. Tailscale installation and login
+      5. OpenSSH, sshd_config, ACLs, firewall and failure diagnostics
+      6. orchestration and result reporting, then the entry point
+
+    Usage:
+      powershell -ExecutionPolicy Bypass -File SETUP.ps1
+      powershell -ExecutionPolicy Bypass -File SETUP.ps1 -ExpectedTailnet example.ts.net
+      powershell -ExecutionPolicy Bypass -File SETUP.ps1 -ResetTailscalePrefs
+      powershell -ExecutionPolicy Bypass -File SETUP.ps1 -AllowPublicSshExposure
+      . .\SETUP.ps1 -LibraryOnly    # define functions only, change nothing
+#>
+
 param(
     [string]$RelaunchWorkingDirectory,
     [string]$InteractiveUserName,
+    [string]$ExpectedTailnet,
+    [switch]$ResetTailscalePrefs,
+    [switch]$AllowPublicSshExposure,
     [switch]$LibraryOnly
 )
 
@@ -44,6 +68,15 @@ if (-not $LibraryOnly -and -not ([Security.Principal.WindowsPrincipal][Security.
     if ($InteractiveUserName) {
         $relaunchArgs += @('-InteractiveUserName', (& $quote $InteractiveUserName))
     }
+    if ($ExpectedTailnet) {
+        $relaunchArgs += @('-ExpectedTailnet', (& $quote $ExpectedTailnet))
+    }
+    if ($ResetTailscalePrefs) {
+        $relaunchArgs += '-ResetTailscalePrefs'
+    }
+    if ($AllowPublicSshExposure) {
+        $relaunchArgs += '-AllowPublicSshExposure'
+    }
     try {
         $elevated = Start-Process -FilePath $psExe -ArgumentList $relaunchArgs `
             -Verb RunAs -Wait -PassThru
@@ -59,8 +92,19 @@ if ($RelaunchWorkingDirectory -and (Test-Path -LiteralPath $RelaunchWorkingDirec
     Set-Location -LiteralPath $RelaunchWorkingDirectory
 }
 
+$ExpectedTailnet = if ($ExpectedTailnet) {
+    $ExpectedTailnet.Trim()
+} elseif ($env:TS_EXPECTED_TAILNET) {
+    ([string]$env:TS_EXPECTED_TAILNET).Trim()
+} else {
+    $null
+}
+
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+Set-StrictMode -Version Latest
+# Native commands set this, but the helpers read it before the first one runs.
+$global:LASTEXITCODE = 0
 
 try {
     $OutputEncoding = [System.Text.Encoding]::UTF8
@@ -73,9 +117,6 @@ $SshPort = 22
 $SshTargetUserName = $null # Resolved from the built-in account's RID 500 below.
 $SshCurrentUserName = $InteractiveUserName
 $SshTargetAuthorizedKeysFile = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
-$script:SshTargetSid = $null
-$script:SshTargetUserNames = @()
-$script:PreviousSshPort = $null
 $SshPublicKeys = @(
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHCru1fsEf+V1Dp6etLeB28qkMLDdd/CO2cdYN2takSB YLX-mac',
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINnCe0w8jneYzlCU3ozapFNqQX138WaNau22kuhd6wA+ STAR-WSL',
@@ -87,8 +128,27 @@ $TgChatId   = '7765138435'
 
 $script:ManagedUserBlockBegin = '# BEGIN YLX CURRENT USER AUTHORIZED_KEYS'
 $script:ManagedUserBlockEnd   = '# END YLX CURRENT USER AUTHORIZED_KEYS'
+$script:DisabledOptionCommentPrefix = '# [SETUP.ps1] disabled: '
+
+$script:SshTargetSid = $null
+$script:SshTargetUserNames = @()
+$script:SshAdministratorState = 'unknown'
+$script:SshFirewallExposureProblems = @()
+$script:PreviousSshPort = $null
+$script:TailscalePreservedPrefs = $null
+$script:TailscalePrefsReset = $false
+$script:OpenSshInstallLog = $null
+$script:OpenSshRestartNeeded = $false
+$script:ValidatedTailscaleIp = $null
+$script:AllowPublicSshExposure = [bool]$AllowPublicSshExposure
+$script:OpenSshServiceStateChanges = New-Object System.Collections.Generic.List[object]
+$script:SetupFileBackups = @{}
 
 $FailedSteps = New-Object System.Collections.Generic.List[string]
+
+# ---------------------------------------------------------------------------
+# 1. Infrastructure: logging, required steps and process PATH
+# ---------------------------------------------------------------------------
 
 function Write-Log  { param($m) Write-Host "[*] $m" -ForegroundColor Cyan }
 function Write-Warn { param($m) Write-Host "[!] $m" -ForegroundColor Yellow }
@@ -123,16 +183,82 @@ function Test-CommandExists {
     return [bool](Get-Command $Name -ErrorAction SilentlyContinue)
 }
 
-function Get-NativeProgramFiles {
-    foreach ($candidate in @(
-        $env:ProgramW6432,
-        [Environment]::GetEnvironmentVariable('ProgramW6432', 'Machine'),
-        $env:ProgramFiles
-    )) {
-        if ($candidate) { return $candidate }
+function Write-TextFileAtomic {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string[]]$Lines,
+        [Parameter(Mandatory)][System.Text.Encoding]$Encoding
+    )
+
+    $directory = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+        New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop | Out-Null
     }
-    throw 'Unable to determine the native Program Files directory'
+
+    $leaf = Split-Path -Leaf $Path
+    $temporary = Join-Path $directory ('.{0}.{1}.tmp' -f $leaf, [guid]::NewGuid().ToString('N'))
+    try {
+        [IO.File]::WriteAllLines($temporary, [string[]]$Lines, $Encoding)
+        if (Test-Path -LiteralPath $Path -PathType Leaf) {
+            if (-not $script:SetupFileBackups.ContainsKey($Path)) {
+                $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+                $backup = $Path + '.before-setup-' + $stamp + '.bak'
+                Copy-Item -LiteralPath $Path -Destination $backup -ErrorAction Stop
+                $script:SetupFileBackups[$Path] = $backup
+            }
+            $replaceBackup = $temporary + '.replace-old'
+            try {
+                [IO.File]::Replace($temporary, $Path, $replaceBackup)
+                Remove-Item -LiteralPath $replaceBackup -Force -ErrorAction SilentlyContinue
+            } catch {
+                # Some filesystems/ACL combinations reject Replace even when the
+                # caller can rename over the destination.  The timestamped
+                # backup above still provides rollback.
+                Move-Item -LiteralPath $temporary -Destination $Path -Force -ErrorAction Stop
+            }
+        } else {
+            Move-Item -LiteralPath $temporary -Destination $Path -ErrorAction Stop
+        }
+    } finally {
+        if (Test-Path -LiteralPath $temporary -PathType Leaf) {
+            Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
+
+function New-SecureSetupTempPath {
+    param([string]$Extension)
+
+    $root = Join-Path $env:ProgramData 'SSHSetup\temp'
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) {
+        New-Item -ItemType Directory -Path $root -Force -ErrorAction Stop | Out-Null
+    }
+    try {
+        Assert-SshDirectoryAclReady -Path $root
+    } catch {
+        Set-SshDirectoryAcl -Path $root
+        Assert-SshDirectoryAclReady -Path $root
+    }
+    if ($Extension -and -not $Extension.StartsWith('.')) { $Extension = '.' + $Extension }
+    return Join-Path $root ([guid]::NewGuid().ToString('N') + $Extension)
+}
+
+function Assert-AuthenticodeSignedInstaller {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$SubjectPattern,
+        [Parameter(Mandatory)][string]$Label
+    )
+
+    $signature = Get-AuthenticodeSignature -FilePath $Path -ErrorAction Stop
+    $signerSubject = if ($signature.SignerCertificate) { [string]$signature.SignerCertificate.Subject } else { 'none' }
+    if ($signature.Status -ne 'Valid' -or -not $signature.SignerCertificate -or $signerSubject -notmatch $SubjectPattern) {
+        $detail = 'status=' + $signature.Status + ', signer=' + $signerSubject
+        $message = $Label + ' signature validation failed (' + $detail + ')'
+        throw $message
+    }
+}
+
 
 function Update-ProcessPath {
     $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
@@ -148,6 +274,64 @@ function Update-ProcessPath {
             $env:Path = "$env:Path;$tsDir"
         }
     }
+}
+
+# ---------------------------------------------------------------------------
+# 2. Read-only checks, shared with verify-ssh-config.ps1 -LibraryOnly
+# ---------------------------------------------------------------------------
+
+function Get-NativeProgramFiles {
+    # A 32-bit PowerShell on 64-bit Windows sees a redirected Program Files.
+    foreach ($candidate in @(
+        $env:ProgramW6432,
+        [Environment]::GetEnvironmentVariable('ProgramW6432', 'Machine'),
+        $env:ProgramFiles
+    )) {
+        if ($candidate) { return $candidate }
+    }
+    throw 'Unable to determine the native Program Files directory'
+}
+
+function Get-NativeSystemPath {
+    param([string]$RelativePath)
+    $directory = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+        'Sysnative'
+    } else { 'System32' }
+    return Join-Path (Join-Path $env:WINDIR $directory) $RelativePath
+}
+
+function Get-OpenSshInstallRoot {
+    # Directory holding sshd.exe, ssh-keygen.exe and sshd_config_default.
+    # Prefers System32\OpenSSH (Windows capability install) and falls back to
+    # Program Files\OpenSSH (Win32-OpenSSH GitHub MSI), so the config template
+    # and tools are found whichever install path a machine ended up on.
+    $systemPath = Get-NativeSystemPath 'OpenSSH'
+    if (Test-Path -LiteralPath (Join-Path $systemPath 'sshd.exe') -PathType Leaf) {
+        return $systemPath
+    }
+    try {
+        $programFilesPath = Join-Path (Get-NativeProgramFiles) 'OpenSSH'
+        if (Test-Path -LiteralPath (Join-Path $programFilesPath 'sshd.exe') -PathType Leaf) {
+            return $programFilesPath
+        }
+    } catch {}
+    # Neither exists: return the System32 path so callers report a concrete
+    # path in their "not found" diagnostics instead of an empty string.
+    return $systemPath
+}
+
+function Get-JsonProperty {
+    # ConvertFrom-Json output changes shape between product versions, and
+    # reading a property that is not there throws under Set-StrictMode.
+    param(
+        [AllowNull()]$Object,
+        [string]$Name,
+        [AllowNull()]$Default = $null
+    )
+    if ($null -eq $Object) { return $Default }
+    $property = $Object.PSObject.Properties[$Name]
+    if (-not $property) { return $Default }
+    return $property.Value
 }
 
 function Get-TailscaleExe {
@@ -166,6 +350,333 @@ function Get-TailscaleExe {
     }
     return $null
 }
+
+function Get-TailscaleIpAddress {
+    # Returns the first address of the requested family, or $null.  This is a
+    # diagnostic helper, so it must not leak a native exit code into the
+    # caller's required-step bookkeeping.
+    param(
+        [AllowNull()][string]$Exe,
+        [ValidateSet(4, 6)][int]$Family = 4
+    )
+    if (-not $Exe) { return $null }
+    try {
+        $value = [string](& $Exe ip "-$Family" 2>$null | Select-Object -First 1)
+        $value = $value.Trim()
+        if ($value) { return $value }
+        return $null
+    } finally {
+        $global:LASTEXITCODE = 0
+    }
+}
+
+function Test-TailscaleIPv4 {
+    param([string]$Address)
+    $parsed = $null
+    if (-not [Net.IPAddress]::TryParse($Address, [ref]$parsed)) { return $false }
+    $bytes = $parsed.GetAddressBytes()
+    return $bytes.Length -eq 4 -and $bytes[0] -eq 100 -and $bytes[1] -ge 64 -and $bytes[1] -le 127
+}
+
+function Test-TailscaleIPv6 {
+    # Tailscale hands out IPv6 addresses from the fd7a:115c:a1e0::/48 ULA range.
+    param([string]$Address)
+    $parsed = $null
+    if (-not [Net.IPAddress]::TryParse($Address, [ref]$parsed)) { return $false }
+    if ($parsed.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetworkV6) { return $false }
+    $bytes = $parsed.GetAddressBytes()
+    return $bytes[0] -eq 0xfd -and $bytes[1] -eq 0x7a -and $bytes[2] -eq 0x11 -and
+        $bytes[3] -eq 0x5c -and $bytes[4] -eq 0xa1 -and $bytes[5] -eq 0xe0
+}
+
+function Get-TailscaleFirewallRanges {
+    # sshd listens on both families, so the inbound rule has to cover the
+    # Tailscale range of both families and nothing else.
+    return @(
+        '100.64.0.0/10',
+        'fd7a:115c:a1e0::/48'
+    )
+}
+
+function Test-TailscaleFirewallRange {
+    param([AllowNull()][object[]]$RemoteAddresses)
+
+    $normalized = @(
+        foreach ($address in @($RemoteAddresses)) {
+            $value = ([string]$address).Trim().ToLowerInvariant()
+            # netsh and some policies spell the IPv4 range with a dotted mask.
+            if ($value -eq '100.64.0.0/255.192.0.0') { $value = '100.64.0.0/10' }
+            if ($value) { $value }
+        }
+    )
+    $expected = Get-TailscaleFirewallRanges
+    if ($normalized.Count -ne $expected.Count) { return $false }
+    foreach ($range in $expected) {
+        if ($normalized -notcontains $range) { return $false }
+    }
+    return $true
+}
+
+function Get-SshdServiceExecutable {
+    try {
+        $service = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction Stop
+        if (-not $service -or -not $service.PathName) { return $null }
+
+        $commandLine = [Environment]::ExpandEnvironmentVariables([string]$service.PathName)
+        $candidate = $null
+        if ($commandLine -match '^\s*"([^"]+\.exe)"') {
+            $candidate = $Matches[1]
+        } elseif ($commandLine -match '^\s*(.+?\.exe)(?:\s|$)') {
+            $candidate = $Matches[1].Trim()
+        }
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            return $candidate
+        }
+    } catch {}
+    return $null
+}
+
+function Get-SshdExe {
+    # Prefer the binary the sshd service actually launches: PATH may hold a
+    # second OpenSSH installation with different defaults or features.
+    $serviceExe = Get-SshdServiceExecutable
+    if ($serviceExe) { return $serviceExe }
+
+    $candidate = Join-Path (Get-OpenSshInstallRoot) 'sshd.exe'
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+
+    $cmd = Get-Command sshd.exe -ErrorAction SilentlyContinue
+    if (-not $cmd) { $cmd = Get-Command sshd -ErrorAction SilentlyContinue }
+    if ($cmd) { return $(if ($cmd.Path) { $cmd.Path } else { $cmd.Source }) }
+    return $null
+}
+
+function Get-SshdConfigValue {
+    # Reads an option from the global part of sshd_config only: everything
+    # after the first Match line is conditional and is not a global setting.
+    param([string]$ConfigFile, [string]$Key)
+    if (-not (Test-Path -LiteralPath $ConfigFile)) { return $null }
+    foreach ($line in @(Get-Content -LiteralPath $ConfigFile -ErrorAction SilentlyContinue)) {
+        if ($line -match '^\s*Match\s+') { break }
+        $plain = ($line -split '#', 2)[0]
+        if ($plain -match ("^\s*" + [regex]::Escape($Key) + "\s+(\S+)")) { return $Matches[1] }
+    }
+    return $null
+}
+
+function Get-SshdEffectiveConfig {
+    param([AllowNull()][string]$SshdPath, [AllowNull()][string]$ConnectionContext)
+    if (-not $SshdPath) { return @() }
+    $output = if ($ConnectionContext) {
+        & $SshdPath -T -C $ConnectionContext 2>$null
+    } else {
+        & $SshdPath -T 2>$null
+    }
+    if ($LASTEXITCODE -eq 0) { return @($output) }
+    return @()
+}
+
+function Get-SshdEffectiveValue {
+    param([AllowNull()][string[]]$Config, [string]$Key)
+    foreach ($line in @($Config)) {
+        if ($line -match ("^" + [regex]::Escape($Key) + "\s+(.+)$")) { return $Matches[1].Trim() }
+    }
+    return $null
+}
+
+function Get-SshdEffectiveValues {
+    param([AllowNull()][string[]]$Config, [string]$Key)
+    $values = New-Object System.Collections.Generic.List[string]
+    foreach ($line in @($Config)) {
+        if ($line -match ("^" + [regex]::Escape($Key) + "\s+(.+)$")) {
+            $values.Add($Matches[1].Trim())
+        }
+    }
+    return @($values)
+}
+
+function Test-AdministratorAuthorizedKeysValue {
+    param(
+        [AllowNull()][string]$Value,
+        [AllowNull()][string]$Path
+    )
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    $candidate = $Value.Trim()
+    if ($candidate -match '^"([^"]+)"$') {
+        $candidate = $Matches[1]
+    } elseif ($candidate.Contains('"')) {
+        return $false
+    }
+    $actual = $candidate.Replace('\', '/').TrimEnd('/').ToLowerInvariant()
+    $programDataPath = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
+    $expected = @(
+        '__programdata__/ssh/administrators_authorized_keys',
+        $programDataPath.Replace('\', '/').ToLowerInvariant()
+    )
+    if ($Path) {
+        $expected += $Path.Replace('\', '/').TrimEnd('/').ToLowerInvariant()
+    }
+    return $actual -in $expected
+}
+
+function Assert-SshPublicKeyConfiguration {
+    param([string[]]$Keys = $SshPublicKeys)
+
+    if (-not $Keys -or $Keys.Count -eq 0) {
+        throw '$SshPublicKeys is empty; refusing to disable password authentication without a public key'
+    }
+    $validKeys = 0
+    foreach ($raw in $Keys) {
+        $line = ([string]$raw).Trim()
+        if (-not $line -or $line.StartsWith('#')) { continue }
+        $parts = @($line -split '\s+', 3)
+        if ($parts.Count -lt 2 -or
+            $parts[0] -notmatch '^(ssh-|ecdsa-|sk-|rsa-sha2-)' -or
+            $parts[1] -notmatch '^[A-Za-z0-9+/]+={0,3}$') {
+            throw "Invalid SSH public key entry: $(($line -split '\s+')[0])"
+        }
+        $validKeys++
+    }
+    if ($validKeys -eq 0) {
+        throw '$SshPublicKeys contains no usable public keys'
+    }
+}
+
+function Get-SshUserNameProblem {
+    # sshd_config reads User/Match/AllowUsers values as patterns, and Windows
+    # local account names allow far fewer characters; reject exactly what is
+    # invalid in one or the other and leave the rest (including `!`) alone.
+    param([AllowNull()][string]$UserName)
+
+    if ([string]::IsNullOrWhiteSpace($UserName)) { return 'name is empty' }
+    $name = $UserName.Trim()
+    if ($name -match '\s') { return 'name contains whitespace' }
+    $invalid = @([regex]::Matches($name, '[\\"\@,/\[\]:;|=,+*?<>]') |
+        ForEach-Object Value | Sort-Object -Unique)
+    if ($invalid.Count) {
+        return "name contains characters that are invalid in a Windows account name or significant to sshd_config: $($invalid -join ' ')"
+    }
+    return $null
+}
+
+function Get-RestrictedSshPathAclProblems {
+    # Contract for files that hold SSH key material: no inheritance, owner
+    # Administrators, and exactly SYSTEM plus Administrators with FullControl.
+    param(
+        [string]$Path,
+        [AllowNull()][string]$Label
+    )
+    if (-not $Label) { $Label = $Path }
+
+    $problems = New-Object System.Collections.Generic.List[string]
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    $allowed = @('S-1-5-18', 'S-1-5-32-544')
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if (-not $acl.AreAccessRulesProtected) { $problems.Add("$Label still inherits permissions") }
+    if ($ownerSid -ne 'S-1-5-32-544') { $problems.Add("$Label owner is $ownerSid, expected S-1-5-32-544") }
+    if ($rules.Count -ne 2) { $problems.Add("$Label has $($rules.Count) ACL entries, expected 2") }
+    foreach ($rule in $rules) {
+        $sid = $rule.IdentityReference.Value
+        if ($sid -notin $allowed) { $problems.Add("$Label grants $sid") }
+        if ($rule.IsInherited) { $problems.Add("$Label keeps inherited entry $sid") }
+        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) {
+            $problems.Add("$Label has a non-Allow entry for $sid")
+        }
+        $fullControl = [Security.AccessControl.FileSystemRights]::FullControl
+        if (($rule.FileSystemRights -band $fullControl) -ne $fullControl) {
+            $problems.Add("$Label does not grant FullControl to $sid")
+        }
+    }
+    foreach ($sid in $allowed) {
+        if (-not ($rules | Where-Object { $_.IdentityReference.Value -eq $sid })) {
+            $problems.Add("$Label is missing $sid")
+        }
+    }
+    return @($problems)
+}
+
+function Get-SshDirectoryAclProblems {
+    # The ssh directory must stay readable for non-administrators (the OpenSSH
+    # client reads the system-wide ssh_config from it) but must not be writable
+    # by them: a writable ssh directory lets anyone plant files next to the
+    # managed key material.
+    param(
+        [string]$Path,
+        [AllowNull()][string]$Label
+    )
+    if (-not $Label) { $Label = $Path }
+
+    $problems = New-Object System.Collections.Generic.List[string]
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if (-not $acl.AreAccessRulesProtected) { $problems.Add("$Label still inherits permissions") }
+
+    $adminSids = @('S-1-5-18', 'S-1-5-32-544')
+    $fullControl = [Security.AccessControl.FileSystemRights]::FullControl
+    $writeRights = [Security.AccessControl.FileSystemRights]::WriteData -bor
+        [Security.AccessControl.FileSystemRights]::AppendData -bor
+        [Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor
+        [Security.AccessControl.FileSystemRights]::WriteAttributes -bor
+        [Security.AccessControl.FileSystemRights]::Delete -bor
+        [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+        [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+        [Security.AccessControl.FileSystemRights]::TakeOwnership
+
+    foreach ($rule in $rules) {
+        $sid = $rule.IdentityReference.Value
+        if ($sid -in $adminSids) {
+            if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+                ($rule.FileSystemRights -band $fullControl) -ne $fullControl) {
+                $problems.Add("$Label does not grant FullControl to $sid")
+            }
+            continue
+        }
+        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
+        if (($rule.FileSystemRights -band $writeRights) -ne 0) {
+            $problems.Add("$Label is writable by $sid")
+        }
+    }
+    foreach ($sid in $adminSids) {
+        if (-not ($rules | Where-Object { $_.IdentityReference.Value -eq $sid })) {
+            $problems.Add("$Label is missing $sid")
+        }
+    }
+    return @($problems)
+}
+
+function Get-SshBanner {
+    param([string]$Address, [int]$Port, [int]$TimeoutMs = 5000)
+
+    $client = New-Object Net.Sockets.TcpClient
+    $stream = $null
+    $reader = $null
+    $async = $null
+    try {
+        $async = $client.BeginConnect($Address, $Port, $null, $null)
+        if (-not $async.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) {
+            throw "SSH connection to $Address`:$Port timed out"
+        }
+        $client.EndConnect($async)
+        $stream = $client.GetStream()
+        $stream.ReadTimeout = $TimeoutMs
+        $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::ASCII, $false, 1024, $true)
+        $banner = $reader.ReadLine()
+        if ($banner -notmatch '^SSH-(?:2\.0|1\.99)-') {
+            throw "unexpected SSH protocol banner from $Address`:$Port`: $banner"
+        }
+        return $banner
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        if ($stream) { $stream.Dispose() }
+        if ($async -and $async.AsyncWaitHandle) { $async.AsyncWaitHandle.Close() }
+        $client.Dispose()
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 3. Telegram delivery
+# ---------------------------------------------------------------------------
 
 function Split-TelegramText {
     param(
@@ -218,6 +729,11 @@ function Send-Telegram {
         return $false
     }
 }
+
+
+# ---------------------------------------------------------------------------
+# 4. Tailscale installation and login
+# ---------------------------------------------------------------------------
 
 function Get-PublicIp {
     try {
@@ -273,15 +789,74 @@ function Get-NativeMsiexec {
     return 'msiexec.exe'
 }
 
+function Remove-BrokenTailscaleMsiProduct {
+    # If tailscale.exe is missing but an MSI product record is still registered,
+    # a fresh install fails with exit 1603 because the installer tries to repair
+    # an existing product and the working tree is gone.  Silently uninstall the
+    # orphaned record so the next install starts clean.
+    #
+    # This uninstalls software, so it carries its own guard rather than relying
+    # on the caller's "already installed" check: a Get-TailscaleExe miss (odd
+    # PATH, relocated Program Files) must never remove a healthy installation.
+    if (Get-TailscaleExe) {
+        Write-Log 'Tailscale executable is present; leaving the MSI product registration alone.'
+        return
+    }
+    $service = Get-Service -Name Tailscale -ErrorAction SilentlyContinue
+    if ($service -and $service.Status -eq 'Running') {
+        Write-Warn 'Tailscale service is running although tailscale.exe was not found; leaving the installation alone.'
+        return
+    }
+
+    $uninstallRoots = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+    )
+    foreach ($root in $uninstallRoots) {
+        if (-not (Test-Path $root)) { continue }
+        foreach ($key in (Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+            $displayName = [string]$key.GetValue('DisplayName', '')
+            # Anchored match: do not touch an unrelated product whose name
+            # merely contains "Tailscale".
+            if ($displayName -notmatch '^Tailscale(\s|$)') { continue }
+            $uninstallString = $key.GetValue('UninstallString', $null)
+            if (-not $uninstallString) { continue }
+            # Extract the MSI product GUID from an MsiExec /I or /X string.
+            $guid = if ($uninstallString -match '\{[0-9A-Fa-f\-]{36}\}') { $Matches[0] } else { $null }
+            if (-not $guid) { continue }
+            $msiexec = Get-NativeMsiexec
+            Write-Warn "Found orphaned Tailscale MSI product ($guid); removing before reinstall..."
+            try {
+                $p = Start-Process -FilePath $msiexec -Wait -PassThru `
+                    -ArgumentList @('/x', $guid, '/quiet', '/norestart')
+                if ($p.ExitCode -notin @(0, 3010, 1605)) {
+                    Write-Warn "Tailscale MSI uninstall exited with $($p.ExitCode); proceeding anyway."
+                }
+            } catch {
+                Write-Warn "Tailscale MSI uninstall failed: $($_.Exception.Message); proceeding anyway."
+            } finally {
+                $global:LASTEXITCODE = 0
+            }
+        }
+    }
+}
+
 function Install-TailscaleStandalone {
     $arch = Get-TailscaleMsiArchitecture
-    $installer = Join-Path $env:TEMP "tailscale-setup-latest-$arch.msi"
-    $msiLog = Join-Path $env:TEMP "tailscale-msi-install-$arch.log"
+    $installer = New-SecureSetupTempPath '.msi'
+    $msiLog = New-SecureSetupTempPath '.log'
     $msiexec = Get-NativeMsiexec
+    Remove-BrokenTailscaleMsiProduct
     Write-Log "Downloading the official Tailscale MSI (native architecture: $arch)..."
+    $downloaded = $false
+    $signatureChecked = $false
     try {
         Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-$arch.msi" `
             -OutFile $installer -UseBasicParsing
+        $downloaded = $true
+        Assert-AuthenticodeSignedInstaller -Path $installer `
+            -SubjectPattern '(^|,\s*)CN=Tailscale Inc\.(?:,|$)' -Label 'Tailscale MSI'
+        $signatureChecked = $true
         $process = Start-Process -FilePath $msiexec -Wait -PassThru -ArgumentList @(
             '/i', ('"' + $installer + '"'),
             '/quiet', '/norestart',
@@ -292,6 +867,7 @@ function Install-TailscaleStandalone {
             throw "Tailscale MSI installer exited with code $($process.ExitCode) (log: $msiLog)"
         }
     } catch {
+        if ($downloaded -and -not $signatureChecked) { throw }
         Update-ProcessPath
         if (Get-TailscaleExe) {
             Write-Warn "The Tailscale MSI returned an error, but tailscale.exe is installed; continuing. Installer detail: $($_.Exception.Message)"
@@ -305,20 +881,18 @@ function Install-TailscaleStandalone {
 }
 
 function Install-TailscaleBootstrapper {
-    $installer = Join-Path $env:TEMP 'tailscale-setup-latest.exe'
-    $exeLog = Join-Path $env:TEMP 'tailscale-exe-install.log'
+    $installer = New-SecureSetupTempPath '.exe'
+    $exeLog = New-SecureSetupTempPath '.log'
     Write-Log 'Downloading the official Tailscale Windows installer (.exe)...'
+    $downloaded = $false
+    $signatureChecked = $false
     try {
         Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe' `
             -OutFile $installer -UseBasicParsing
-
-        $signature = Get-AuthenticodeSignature -FilePath $installer
-        if ($signature.Status -ne 'Valid' -or
-            -not $signature.SignerCertificate -or
-            $signature.SignerCertificate.Subject -notmatch '(^|,\s*)CN=Tailscale Inc\.(?:,|$)') {
-            throw "Tailscale installer signature validation failed (status=$($signature.Status), signer=$($signature.SignerCertificate.Subject))"
-        }
-
+        $downloaded = $true
+        Assert-AuthenticodeSignedInstaller -Path $installer `
+            -SubjectPattern '(^|,\s*)CN=Tailscale Inc\.(?:,|$)' -Label 'Tailscale EXE'
+        $signatureChecked = $true
         $process = Start-Process -FilePath $installer -Wait -PassThru -ArgumentList @(
             '/quiet', '/norestart',
             '/log', ('"' + $exeLog + '"')
@@ -328,6 +902,7 @@ function Install-TailscaleBootstrapper {
             throw "Tailscale EXE installer exited with code $($process.ExitCode) (log: $exeLog)"
         }
     } catch {
+        if ($downloaded -and -not $signatureChecked) { throw }
         Update-ProcessPath
         if (Get-TailscaleExe) {
             Write-Warn "The Tailscale EXE installer returned an error, but tailscale.exe is installed; continuing. Installer detail: $($_.Exception.Message)"
@@ -365,21 +940,30 @@ function Install-Tailscale {
     }
 
     if (Test-CommandExists 'winget') {
-        Write-Log 'Installing Tailscale via winget...'
-        winget install --id Tailscale.Tailscale -e --silent `
-            --accept-source-agreements --accept-package-agreements
-        $wingetExit = $global:LASTEXITCODE
-        if ($wingetExit -ne 0) {
-            $global:LASTEXITCODE = 0
-            Update-ProcessPath
-            if (Get-TailscaleExe) {
-                Write-Warn "winget returned exit=$wingetExit, but Tailscale is installed; continuing."
-            } else {
-                $unsignedExit = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int32]$wingetExit), 0)
-                $wingetHex = '0x{0:X8}' -f $unsignedExit
-                Write-Warn "winget install failed (exit=$wingetExit, $wingetHex); falling back to the official installers."
-                Install-TailscaleOfficialFallback
+        # winget.exe on some machines is an AppX execution-alias stub that cannot be
+        # launched from an elevated session; catch that failure and fall through to
+        # the official installers rather than letting it kill the entire step.
+        try {
+            Write-Log 'Installing Tailscale via winget...'
+            winget install --id Tailscale.Tailscale -e --silent `
+                --accept-source-agreements --accept-package-agreements
+            $wingetExit = $global:LASTEXITCODE
+            if ($wingetExit -ne 0) {
+                $global:LASTEXITCODE = 0
+                Update-ProcessPath
+                if (Get-TailscaleExe) {
+                    Write-Warn "winget returned exit=$wingetExit, but Tailscale is installed; continuing."
+                } else {
+                    $unsignedExit = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int32]$wingetExit), 0)
+                    $wingetHex = '0x{0:X8}' -f $unsignedExit
+                    Write-Warn "winget install failed (exit=$wingetExit, $wingetHex); falling back to the official installers."
+                    Install-TailscaleOfficialFallback
+                }
             }
+        } catch {
+            $global:LASTEXITCODE = 0
+            Write-Warn "winget could not be launched ($($_.Exception.Message)); falling back to the official installers."
+            Install-TailscaleOfficialFallback
         }
     } else {
         Write-Log 'winget unavailable; using the official installers.'
@@ -391,6 +975,161 @@ function Install-Tailscale {
         throw 'Tailscale installer completed, but tailscale.exe was not found'
     }
 }
+
+function Enable-TailscaleService {
+    $svc = Wait-ServiceRegistered -Name Tailscale
+    Set-Service -Name Tailscale -StartupType Automatic -ErrorAction Stop
+    if ($svc.Status -ne 'Running') {
+        Start-Service -Name Tailscale -ErrorAction Stop
+    }
+}
+
+function Get-TailscaleTailnetName {
+    param([AllowNull()]$Status)
+
+    if (-not $Status) { return $null }
+    $current = Get-JsonProperty -Object $Status -Name 'CurrentTailnet'
+    $name = [string](Get-JsonProperty -Object $current -Name 'Name' -Default '')
+    if (-not $name) {
+        $name = [string](Get-JsonProperty -Object $current -Name 'MagicDNSSuffix' -Default '')
+    }
+    if (-not $name) {
+        $name = [string](Get-JsonProperty -Object $Status -Name 'MagicDNSSuffix' -Default '')
+    }
+    $name = $name.Trim()
+    if ($name) { return $name }
+    return $null
+}
+
+function Assert-TailscaleTailnet {
+    param(
+        [AllowNull()]$Status,
+        [AllowNull()][string]$Expected
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Expected)) { return }
+    $actual = Get-TailscaleTailnetName -Status $Status
+    if (-not $actual) {
+        throw "Unable to verify the active Tailscale tailnet; expected '$Expected'"
+    }
+    if ($actual -ine $Expected) {
+        throw "Tailscale is connected to '$actual', expected '$Expected'"
+    }
+    Write-Log "Verified Tailscale tailnet: $actual"
+}
+
+function Connect-Tailscale {
+    param([string]$AuthKey, [switch]$ResetPrefs)
+    if (-not $AuthKey) {
+        Write-Err 'No Tailscale auth key found. Set the $TsAuthKey variable at the top of the script.'
+        throw 'missing-authkey'
+    }
+    $ts = Get-TailscaleExe
+    if (-not $ts) { Write-Err 'tailscale.exe not found'; throw 'tailscale-not-found' }
+
+    $status = & $ts status --json 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        try {
+            $statusObject = $status | ConvertFrom-Json
+            if ((Get-JsonProperty -Object $statusObject -Name 'BackendState') -eq 'Running') {
+                Assert-TailscaleTailnet -Status $statusObject -Expected $ExpectedTailnet
+                Write-Log 'Tailscale is already connected, skipping login'
+                return
+            }
+        } catch {
+            if ($_.Exception.Message -match '^Tailscale is connected|^Unable to verify') { throw }
+        }
+    }
+
+    # Logging in without --reset keeps the options this script does not manage
+    # (exit node, advertised routes, --accept-routes); --reset is opt-in
+    # because it silently restores all of them to their defaults.
+    $preservedPrefs = if ($ResetPrefs) { $null } else { Get-TailscalePrefsSummary -Exe $ts }
+    Write-Log 'Logging in to Tailscale (auth key read, not echoed)...'
+    if ($ResetPrefs) {
+        Write-Warn 'Resetting previously configured tailscale up options (--reset).'
+        & $ts up --reset --authkey $AuthKey --unattended
+    } else {
+        if ($preservedPrefs) {
+            Write-Log "Keeping previously configured tailscale up options: $preservedPrefs"
+        }
+        & $ts up --authkey $AuthKey --unattended
+    }
+    Assert-NativeCommandSucceeded 'tailscale up'
+    $script:TailscalePreservedPrefs = $preservedPrefs
+}
+
+function Get-TailscalePrefsSummary {
+    # Lists the tailscale up options that a login without --reset keeps.
+    param([AllowNull()][string]$Exe)
+    if (-not $Exe) { return $null }
+
+    $raw = & $Exe debug prefs 2>$null
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0 -or -not $raw) { return $null }
+    $prefs = $null
+    try { $prefs = $raw | ConvertFrom-Json } catch { return $null }
+    if (-not $prefs) { return $null }
+
+    $notes = New-Object System.Collections.Generic.List[string]
+    $routes = @(Get-JsonProperty -Object $prefs -Name 'AdvertiseRoutes' -Default @())
+    if ($routes.Count) { $notes.Add("AdvertiseRoutes=$($routes -join ',')") }
+    if (Get-JsonProperty -Object $prefs -Name 'AdvertiseExitNode' -Default $false) { $notes.Add('AdvertiseExitNode=true') }
+    if (Get-JsonProperty -Object $prefs -Name 'RouteAll' -Default $false) { $notes.Add('RouteAll=true') }
+    if (Get-JsonProperty -Object $prefs -Name 'RunSSH' -Default $false) { $notes.Add('RunSSH=true') }
+    if (Get-JsonProperty -Object $prefs -Name 'ShieldsUp' -Default $false) { $notes.Add('ShieldsUp=true') }
+    $exitNodeId = [string](Get-JsonProperty -Object $prefs -Name 'ExitNodeID' -Default '')
+    if ($exitNodeId) { $notes.Add("ExitNodeID=$exitNodeId") }
+    if ($notes.Count -eq 0) { return $null }
+    return ($notes -join ', ')
+}
+
+function Assert-TailscaleReady {
+    param([int]$Attempts = 15, [int]$DelaySeconds = 2)
+
+    $ts = Get-TailscaleExe
+    if (-not $ts) { throw 'tailscale.exe not found' }
+    $lastState = 'unknown'
+
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        $statusJson = & $ts status --json 2>$null
+        if ($LASTEXITCODE -eq 0 -and $statusJson) {
+            try {
+                $status = $statusJson | ConvertFrom-Json
+                $lastState = [string]$status.BackendState
+                Assert-TailscaleTailnet -Status $status -Expected $ExpectedTailnet
+                $ip = [string](& $ts ip -4 2>$null | Select-Object -First 1)
+                $ip = $ip.Trim()
+                if ($LASTEXITCODE -eq 0 -and $lastState -eq 'Running' -and (Test-TailscaleIPv4 $ip)) {
+                    return $ip
+                }
+            } catch {
+                if ($_.Exception.Message -match '^Tailscale is connected|^Unable to verify') { throw }
+                $lastState = "invalid status JSON: $($_.Exception.Message)"
+            }
+        }
+        if ($attempt -lt $Attempts -and $DelaySeconds -gt 0) {
+            Start-Sleep -Seconds $DelaySeconds
+        }
+    }
+    throw "Tailscale did not become ready (BackendState=$lastState, no valid 100.64.0.0/10 IPv4 address)"
+}
+
+
+# ---------------------------------------------------------------------------
+# 5. OpenSSH, sshd_config, ACLs, firewall and failure diagnostics
+# ---------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+
+
+
 
 function Wait-ServiceRegistered {
     param([string]$Name, [int]$Attempts = 30, [int]$DelaySeconds = 2)
@@ -425,90 +1164,81 @@ function Wait-ServiceState {
     return $state
 }
 
-function Enable-TailscaleService {
-    $svc = Wait-ServiceRegistered -Name Tailscale
-    Set-Service -Name Tailscale -StartupType Automatic -ErrorAction Stop
-    if ($svc.Status -ne 'Running') {
-        Start-Service -Name Tailscale -ErrorAction Stop
+
+
+
+
+
+function Test-TcpPortListening {
+    # Privilege-free probe for "is anything listening on this port".  It uses
+    # the .NET socket table instead of the NetTCPIP provider, which needs WMI
+    # and raises an error when a port has no matching connection at all.
+    param([int]$Port)
+
+    try {
+        $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+    } catch {
+        return $null
     }
+    return [bool](@($listeners | Where-Object { $_.Port -eq $Port }).Count)
 }
 
-function Connect-Tailscale {
-    param([string]$AuthKey)
-    if (-not $AuthKey) {
-        Write-Err 'No Tailscale auth key found. Set the $TsAuthKey variable at the top of the script.'
-        throw 'missing-authkey'
+function Get-TcpPortListenerProcesses {
+    param([int]$Port)
+
+    try {
+        $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop)
+    } catch {
+        return @()
     }
-    $ts = Get-TailscaleExe
-    if (-not $ts) { Write-Err 'tailscale.exe not found'; throw 'tailscale-not-found' }
 
-    $status = & $ts status --json 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        try {
-            if ((($status | ConvertFrom-Json).BackendState) -eq 'Running') {
-                Write-Log 'Tailscale is already connected, skipping login'
-                return
-            }
-        } catch {}
+    $result = New-Object System.Collections.Generic.List[object]
+    foreach ($owner in @($listeners | ForEach-Object OwningProcess | Sort-Object -Unique)) {
+        $process = Get-Process -Id $owner -ErrorAction SilentlyContinue
+        if (-not $process) { continue }
+        $path = $null
+        try { $path = [string]$process.Path } catch {}
+        $startTime = $null
+        try { $startTime = [datetime]$process.StartTime } catch {}
+        $result.Add([pscustomobject]@{
+            ProcessId   = [int]$owner
+            ProcessName = [string]$process.ProcessName
+            Path        = $path
+            StartTime   = $startTime
+        })
     }
-    Write-Log 'Logging in to Tailscale (auth key read, not echoed)...'
-
-    & $ts up --reset --authkey $AuthKey --unattended
-    Assert-NativeCommandSucceeded 'tailscale up'
-}
-
-function Test-TailscaleIPv4 {
-    param([string]$Address)
-    $parsed = $null
-    if (-not [Net.IPAddress]::TryParse($Address, [ref]$parsed)) { return $false }
-    $bytes = $parsed.GetAddressBytes()
-    return $bytes.Length -eq 4 -and $bytes[0] -eq 100 -and $bytes[1] -ge 64 -and $bytes[1] -le 127
-}
-
-function Assert-TailscaleReady {
-    param([int]$Attempts = 15, [int]$DelaySeconds = 2)
-
-    $ts = Get-TailscaleExe
-    if (-not $ts) { throw 'tailscale.exe not found' }
-    $lastState = 'unknown'
-
-    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
-        $statusJson = & $ts status --json 2>$null
-        if ($LASTEXITCODE -eq 0 -and $statusJson) {
-            try {
-                $status = $statusJson | ConvertFrom-Json
-                $lastState = [string]$status.BackendState
-                $ip = [string](& $ts ip -4 2>$null | Select-Object -First 1)
-                $ip = $ip.Trim()
-                if ($LASTEXITCODE -eq 0 -and $lastState -eq 'Running' -and (Test-TailscaleIPv4 $ip)) {
-                    return $ip
-                }
-            } catch {
-                $lastState = "invalid status JSON: $($_.Exception.Message)"
-            }
-        }
-        if ($attempt -lt $Attempts -and $DelaySeconds -gt 0) {
-            Start-Sleep -Seconds $DelaySeconds
-        }
-    }
-    throw "Tailscale did not become ready (BackendState=$lastState, no valid 100.64.0.0/10 IPv4 address)"
+    return $result.ToArray()
 }
 
 function Get-TcpPortListenerState {
     param([int]$Port)
 
-    $listeners = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object LocalPort -eq $Port)
-    if ($listeners.Count -eq 0) { return 'Free' }
+    if ((Test-TcpPortListening -Port $Port) -eq $false) { return 'Free' }
 
-    $owners = @($listeners | ForEach-Object OwningProcess | Sort-Object -Unique)
-    $identified = 0
-    foreach ($owner in $owners) {
-        $process = Get-Process -Id $owner -ErrorAction SilentlyContinue
-        if (-not $process) { continue }
-        $identified++
+    # Port is in use: ask the provider who owns it.  A query that cannot be
+    # answered must not be reported as "free" or as "sshd".
+    $processes = @(Get-TcpPortListenerProcesses -Port $Port)
+    if ($processes.Count -eq 0) { return 'Other' }
+
+    $expectedPath = Get-SshdExe
+    foreach ($process in $processes) {
         if ($process.ProcessName -ine 'sshd') { return 'Other' }
+        if ($expectedPath -and $process.Path) {
+            try {
+                if (-not [IO.Path]::GetFullPath($process.Path).Equals(
+                    [IO.Path]::GetFullPath($expectedPath),
+                    [StringComparison]::OrdinalIgnoreCase)) {
+                    return 'Other'
+                }
+            } catch {
+                return 'Other'
+            }
+        } elseif ($expectedPath) {
+            # A same-named process is not enough when its executable path cannot
+            # be verified while running elevated.
+            return 'Other'
+        }
     }
-    if ($identified -eq 0) { return 'Other' }
     return 'Sshd'
 }
 
@@ -588,24 +1318,6 @@ function Wait-TcpPortListenerState {
     return $state
 }
 
-function Get-SshdServiceExecutable {
-    try {
-        $service = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction Stop
-        if (-not $service.PathName) { return $null }
-
-        $commandLine = [Environment]::ExpandEnvironmentVariables([string]$service.PathName)
-        $candidate = $null
-        if ($commandLine -match '^\s*"([^"]+\.exe)"') {
-            $candidate = $Matches[1]
-        } elseif ($commandLine -match '^\s*(.+?\.exe)(?:\s|$)') {
-            $candidate = $Matches[1].Trim()
-        }
-        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
-            return $candidate
-        }
-    } catch {}
-    return $null
-}
 
 function Get-SshdForegroundDiagnostic {
     param(
@@ -669,7 +1381,10 @@ function Get-SshdRuntimeDiagnostic {
     $parts = New-Object System.Collections.Generic.List[string]
     try {
         $windows = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
-        [void]$parts.Add("Windows=$($windows.DisplayVersion) build=$($windows.CurrentBuild).$($windows.UBR)")
+        $displayVersion = [string](Get-JsonProperty -Object $windows -Name 'DisplayVersion' -Default '')
+        $currentBuild = [string](Get-JsonProperty -Object $windows -Name 'CurrentBuild' -Default '')
+        $updateBuildRevision = [string](Get-JsonProperty -Object $windows -Name 'UBR' -Default '')
+        [void]$parts.Add("Windows=$displayVersion build=$currentBuild.$updateBuildRevision")
     } catch {
         [void]$parts.Add("Windows build query failed: $($_.Exception.Message)")
     }
@@ -831,7 +1546,7 @@ function Select-SshPort {
 function Write-SshdConfigLines {
     param([string]$File, [string[]]$Lines)
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [IO.File]::WriteAllLines($File, $Lines, $utf8NoBom)
+    Write-TextFileAtomic -Path $File -Lines $Lines -Encoding $utf8NoBom
 }
 
 function Initialize-SshTargetUsers {
@@ -847,11 +1562,13 @@ function Initialize-SshTargetUsers {
     if ([string]::IsNullOrWhiteSpace($script:SshTargetUserName)) {
         throw 'local built-in Administrator account (RID 500) has no usable name'
     }
-    if ($script:SshTargetUserName -match '[\s"@,*?!]') {
-        throw "built-in Administrator account name cannot be represented safely in sshd_config: $script:SshTargetUserName"
+    $targetNameProblem = Get-SshUserNameProblem -UserName $script:SshTargetUserName
+    if ($targetNameProblem) {
+        throw "built-in Administrator account name cannot be used in sshd_config ($targetNameProblem): $script:SshTargetUserName"
     }
 
     $administratorEnabled = -not [bool]$account.Disabled
+    $script:SshAdministratorState = if ($administratorEnabled) { 'already enabled' } else { 'was disabled' }
     if (-not $administratorEnabled) {
         $enableFailure = $null
         try {
@@ -881,6 +1598,9 @@ function Initialize-SshTargetUsers {
 
         if (-not $administratorEnabled) {
             Write-Warn "Could not enable built-in Administrator '$script:SshTargetUserName' ($enableFailure); continuing with the current user only."
+            $script:SshAdministratorState = "could not be enabled ($enableFailure)"
+        } else {
+            $script:SshAdministratorState = 'enabled by this run'
         }
     }
 
@@ -986,7 +1706,8 @@ function Get-SshConfigUserNames {
     $seenUsers = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($userName in $sourceNames) {
         if ([string]::IsNullOrWhiteSpace($userName)) { continue }
-        if ($userName -match '[\s"@,*?!]') { throw 'SSH target username cannot be represented safely in sshd_config' }
+        $nameProblem = Get-SshUserNameProblem -UserName $userName
+        if ($nameProblem) { throw "SSH target username cannot be used in sshd_config ($nameProblem): $userName" }
         # Keep the canonical Windows account name for AllowUsers, Match User,
         # diagnostics, and the sshd -T -C validation context.
         $trimmedUserName = $userName.Trim()
@@ -1015,16 +1736,7 @@ function Initialize-SshdConfig {
 function Set-SshHostPrivateKeyAcl {
     param([Parameter(Mandatory)][string]$Path)
 
-    & takeown.exe /F $Path /A | Out-Null
-    Assert-NativeCommandSucceeded "take ownership of SSH host key: $Path"
-    & icacls.exe $Path /reset | Out-Null
-    Assert-NativeCommandSucceeded "reset SSH host key ACL: $Path"
-    & icacls.exe $Path /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null
-    Assert-NativeCommandSucceeded "grant SSH host key ACL: $Path"
-    & icacls.exe $Path '/inheritance:r' | Out-Null
-    Assert-NativeCommandSucceeded "disable SSH host key ACL inheritance: $Path"
-    & icacls.exe $Path /setowner '*S-1-5-32-544' | Out-Null
-    Assert-NativeCommandSucceeded "set SSH host key owner: $Path"
+    Set-RestrictedSshPathAcl -Path $Path
 }
 
 function Get-SshHostKeyDiagnostic {
@@ -1050,8 +1762,9 @@ function Initialize-SshHostKeys {
 
     $keygen = Get-Command ssh-keygen.exe -ErrorAction SilentlyContinue
     if (-not $keygen) {
-        $candidate = Get-NativeSystemPath 'OpenSSH\ssh-keygen.exe'
-        if (Test-Path -LiteralPath $candidate) {
+        $installRoot = Get-OpenSshInstallRoot
+        $candidate = Join-Path $installRoot 'ssh-keygen.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
             $keygen = [pscustomobject]@{ Source = $candidate }
         }
     }
@@ -1112,13 +1825,6 @@ function Test-OpenSshServerInstalled {
     return [bool]($sshd -and $service)
 }
 
-function Get-NativeSystemPath {
-    param([string]$RelativePath)
-    $directory = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
-        'Sysnative'
-    } else { 'System32' }
-    return Join-Path (Join-Path $env:WINDIR $directory) $RelativePath
-}
 
 function Get-OpenSshInstallServices {
     return @(Get-CimInstance Win32_Service -Filter "Name='TrustedInstaller' OR Name='wuauserv' OR Name='BITS'" -ErrorAction Stop)
@@ -1176,12 +1882,45 @@ function Repair-OpenSshInstallServices {
     $disabled = @(Get-OpenSshInstallServices | Where-Object StartMode -eq 'Disabled')
     foreach ($service in $disabled) {
         $name = $service.Name
-        Write-Warn "Restoring installation service '$name' from Disabled to Manual."
-        Write-OpenSshInstallLog "Service repair: $name; Disabled -> Manual (retained after setup)"
+        $state = if ($service.PSObject.Properties['State']) { $service.State } else { $null }
+        $script:OpenSshServiceStateChanges.Add([pscustomobject]@{
+            Name      = $name
+            StartMode = $service.StartMode
+            State     = $state
+        })
+        Write-Warn "Temporarily restoring installation service '$name' from Disabled to Manual."
+        Write-OpenSshInstallLog "Service repair: $name; Disabled -> Manual (restored after setup)"
         Set-Service -Name $name -StartupType Manual -ErrorAction Stop
         Start-Service -Name $name -ErrorAction Stop
     }
     return $disabled.Count
+}
+
+function Restore-OpenSshInstallServices {
+    $changes = @($script:OpenSshServiceStateChanges)
+    if (-not $changes.Count) { return 0 }
+
+    $errors = New-Object System.Collections.Generic.List[string]
+    foreach ($change in $changes) {
+        try {
+            $service = Get-Service -Name $change.Name -ErrorAction Stop
+            $startType = if ($change.StartMode -eq 'Auto') { 'Automatic' } else { $change.StartMode }
+            Set-Service -Name $change.Name -StartupType $startType -ErrorAction Stop
+            if ($change.State -eq 'Stopped' -and $service.Status -ne 'Stopped') {
+                Stop-Service -Name $change.Name -Force -ErrorAction Stop
+            } elseif ($change.State -eq 'Running' -and $service.Status -ne 'Running') {
+                Start-Service -Name $change.Name -ErrorAction Stop
+            }
+            Write-OpenSshInstallLog "Service restore: $($change.Name); $($change.StartMode)/$($change.State)"
+        } catch {
+            $errors.Add("$($change.Name): $($_.Exception.Message)")
+        }
+    }
+    $script:OpenSshServiceStateChanges.Clear()
+    if ($errors.Count) {
+        throw "Could not restore installation service state: $($errors -join '; ')"
+    }
+    return $changes.Count
 }
 
 function Invoke-OpenSshDismInstall {
@@ -1209,6 +1948,70 @@ function Invoke-OpenSshDismInstall {
         throw "DISM failed (exit=$exitCode): $detail$hint"
     }
     return [pscustomobject]@{ RestartNeeded = ($exitCode -eq 3010) }
+}
+
+function Install-OpenSshServerFromGitHub {
+    # Last-resort path when Windows servicing (Add-WindowsCapability + DISM) is
+    # broken (e.g. 0x80080005, wuauserv ExitCode=126).  Downloads the official
+    # Win32-OpenSSH MSI from the PowerShell/Win32-OpenSSH GitHub releases, which
+    # installs sshd without touching Windows Update or TrustedInstaller at all.
+    $arch = switch (Get-TailscaleMsiArchitecture) {
+        'amd64' { 'Win64' }
+        'arm64' { 'ARM64' }
+        default { 'Win32' }
+    }
+    # Release assets carry a version suffix, e.g. OpenSSH-Win64-v10.4.0.0.msi.
+    $assetPattern = "^OpenSSH-$arch(?:-v[\d.]+)?\.msi$"
+    $apiUrl  = 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest'
+    $msiPath = New-SecureSetupTempPath '.msi'
+    $msiLog  = New-SecureSetupTempPath '.log'
+
+    Write-Log "Fetching Win32-OpenSSH release metadata from GitHub..."
+    try {
+        $releaseJson = Invoke-WebRequest -Uri $apiUrl -UseBasicParsing `
+            -Headers @{ 'User-Agent' = 'SETUP.ps1' } -ErrorAction Stop
+    } catch {
+        throw "GitHub release metadata fetch failed: $($_.Exception.Message)"
+    }
+    $release = $releaseJson.Content | ConvertFrom-Json
+    $asset = $release.assets | Where-Object { $_.name -match $assetPattern } | Select-Object -First 1
+    if (-not $asset) {
+        throw "Win32-OpenSSH MSI asset for $arch not found in GitHub release $($release.tag_name)"
+    }
+    $downloadUrl = [string]$asset.browser_download_url
+
+    Write-Log "Downloading Win32-OpenSSH MSI from GitHub ($downloadUrl)..."
+    try {
+        Invoke-WebRequest -Uri $downloadUrl -OutFile $msiPath -UseBasicParsing -ErrorAction Stop
+    } catch {
+        throw "Win32-OpenSSH MSI download failed: $($_.Exception.Message)"
+    }
+
+    # Same trust rule as the Tailscale installers: never run an unsigned or
+    # wrongly signed installer.
+    Assert-AuthenticodeSignedInstaller -Path $msiPath `
+        -SubjectPattern '(^|,\s*)CN=Microsoft Corporation(?:,|$)' -Label 'Win32-OpenSSH MSI'
+
+    $msiexec = Get-NativeMsiexec
+    Write-Log "Installing Win32-OpenSSH via MSI..."
+    try {
+        $p = Start-Process -FilePath $msiexec -Wait -PassThru -ArgumentList @(
+            '/i', ('"' + $msiPath + '"'),
+            'ADDLOCAL=Server',
+            '/quiet', '/norestart',
+            '/l*v', ('"' + $msiLog + '"')
+        )
+        if ($p.ExitCode -notin @(0, 3010)) {
+            throw "Win32-OpenSSH MSI installer exited with code $($p.ExitCode) (log: $msiLog)"
+        }
+        $script:OpenSshRestartNeeded = ($p.ExitCode -eq 3010)
+    } catch {
+        throw "Win32-OpenSSH MSI install failed: $($_.Exception.Message)"
+    } finally {
+        Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue
+        $global:LASTEXITCODE = 0
+    }
+    Write-OpenSshInstallLog "Win32-OpenSSH GitHub MSI install completed; RestartNeeded=$script:OpenSshRestartNeeded"
 }
 
 function Install-OpenSshServerCapability {
@@ -1274,7 +2077,7 @@ function Install-OpenSshServerCapability {
             }
         }
 
-        $script:OpenSshRestartNeeded = [bool]$result.RestartNeeded
+        $script:OpenSshRestartNeeded = [bool]($result -and $result.RestartNeeded)
         Write-OpenSshInstallLog "Installation completed; RestartNeeded=$script:OpenSshRestartNeeded"
         $global:LASTEXITCODE = 0
         Update-ProcessPath
@@ -1290,25 +2093,59 @@ function Install-OpenSshServerCapability {
         }
     } catch {
         $failure = Get-OpenSshInstallError $_
+        # If both Add-WindowsCapability and DISM failed (e.g. 0x80080005 —
+        # Windows servicing infrastructure unavailable), try the Win32-OpenSSH
+        # GitHub MSI which installs sshd entirely without Windows Update/DISM.
+        $rebootRequired = $failure -match '\[REBOOT REQUIRED\]'
+        $servicesDown   = $failure -match '0x80080005|0x80070422|Win32=1058\b|servicing infrastructure unavailable'
+        if (-not $rebootRequired -and $servicesDown) {
+            Write-Warn "Windows servicing unavailable ($failure); trying Win32-OpenSSH GitHub MSI as last resort."
+            try {
+                Install-OpenSshServerFromGitHub
+                $global:LASTEXITCODE = 0
+                Update-ProcessPath
+                $null = Wait-ServiceRegistered -Name sshd
+                if (-not (Get-SshdExe)) {
+                    throw 'Win32-OpenSSH GitHub MSI installed, but sshd.exe was not found'
+                }
+                return
+            } catch {
+                $githubFailure = Get-OpenSshInstallError $_
+                Write-Warn "Win32-OpenSSH GitHub MSI also failed: $githubFailure"
+                $failure = "$failure; GitHub MSI fallback: $githubFailure"
+            }
+        }
         $diagnostics = Get-OpenSshInstallDiagnostics
         $history = if ($failures) { ($failures -join "`n") + "`n" } else { '' }
         $message = "$history$failure`n$diagnostics`nInstall log: $script:OpenSshInstallLog`nServicing log: $env:WINDIR\Logs\DISM\dism.log"
         Write-OpenSshInstallLog $message
         throw $message
+    } finally {
+        try {
+            $null = Restore-OpenSshInstallServices
+        } catch {
+            Write-Warn "Could not restore installation service state: $($_.Exception.Message)"
+            Write-OpenSshInstallLog "Service restore failed: $($_.Exception.Message)"
+        }
     }
 }
 
 function Enable-OpenSSHServer {
+    Invoke-OpenSshOperation 'Validate Windows Firewall profiles' {
+        Assert-FirewallProfilesEnabled
+    }
     Invoke-OpenSshOperation 'OpenSSH capability detection/installation' {
         Install-OpenSshServerCapability
     }
 
     $cfg = Join-Path $env:ProgramData 'ssh\sshd_config'
-    $defaultCfg = Get-NativeSystemPath 'OpenSSH\sshd_config_default'
+    $defaultCfg = Join-Path (Get-OpenSshInstallRoot) 'sshd_config_default'
+    $configHashBefore = Get-FileContentHash -Path $cfg
     Invoke-OpenSshOperation 'Initialize and write sshd_config' {
         Initialize-SshdConfig -ConfigPath $cfg -TemplatePath $defaultCfg
         Select-SshPort
         Set-ManagedSshdConfig -File $cfg -Port $SshPort -UserNames (Get-SshConfigUserNames)
+        Set-SshdConfigAcl -Path $cfg
     }
 
     Invoke-OpenSshOperation 'Generate host keys and validate sshd_config' {
@@ -1321,7 +2158,7 @@ function Enable-OpenSSHServer {
         Set-Service -Name sshd -StartupType Automatic -ErrorAction Stop
 
         try {
-            Start-OrRestartSshdService
+            Update-SshdServiceForConfigChange -ConfigPath $cfg -Port $SshPort -PreviousHash $configHashBefore
             Assert-SshdHealthy -Port $SshPort
         } catch {
             $initialFailure = $_.Exception.Message
@@ -1352,7 +2189,7 @@ function Enable-OpenSSHServer {
                 Write-Warn "Previous sshd_config was preserved at $backup"
                 Initialize-SshHostKeys
                 Assert-SshdConfigValid -ConfigPath $cfg
-                Start-OrRestartSshdService
+                Update-SshdServiceForConfigChange -ConfigPath $cfg -Port $SshPort -PreviousHash $null
                 Assert-SshdHealthy -Port $SshPort
             } catch {
                 $repairFailure = $_.Exception.Message
@@ -1365,49 +2202,134 @@ function Enable-OpenSSHServer {
         }
     }
 
-    try {
-        if (Get-Service -Name ssh-agent -ErrorAction SilentlyContinue) {
-            Set-Service -Name ssh-agent -StartupType Automatic -ErrorAction Stop
-        }
-    } catch {
-        Write-Warn "Optional ssh-agent configuration failed: $($_.Exception.Message)"
-    }
-
     Invoke-OpenSshOperation 'Create the OpenSSH firewall rule' {
         $ruleName = 'OpenSSH-Server-In-TCP'
         $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
         if ($rule) {
             Remove-NetFirewallRule -Name $ruleName -ErrorAction Stop
         }
-        Write-Log "Creating inbound firewall rule (TCP $SshPort)..."
+        $ranges = Get-TailscaleFirewallRanges
+        Write-Log "Creating inbound firewall rule (TCP $SshPort from $($ranges -join ', '))..."
         New-NetFirewallRule -Name $ruleName -DisplayName 'OpenSSH Server (sshd)' `
             -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort $SshPort `
-            -Profile Any -RemoteAddress '100.64.0.0/10' | Out-Null
+            -Profile Any -RemoteAddress $ranges | Out-Null
+    }
+
+    # The managed rule is not the only way this port can be reachable: report
+    # any other enabled inbound rule that exposes it to something wider than
+    # the tailnet instead of silently leaving the machine open.
+    $script:SshFirewallExposureProblems = @(Get-SshFirewallExposureProblems -Port $SshPort -ManagedRuleName 'OpenSSH-Server-In-TCP')
+    foreach ($exposure in $script:SshFirewallExposureProblems) {
+        Write-Warn "Another firewall rule exposes the SSH port: $exposure"
+    }
+    if ($script:SshFirewallExposureProblems.Count -and -not $script:AllowPublicSshExposure) {
+        throw "Refusing to report success while TCP $SshPort is exposed beyond the tailnet. Remove the other rule(s) or rerun with -AllowPublicSshExposure."
     }
 }
 
+function Get-SshdConfigSections {
+    # sshd_config is a global section followed by any number of Match blocks.
+    # Only the global section may be edited as a global option with "first
+    # occurrence wins" semantics, so keep the two parts apart.
+    param([string[]]$Lines)
+
+    $matchIndex = -1
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i] -match '^\s*Match(?:\s|$)') { $matchIndex = $i; break }
+    }
+    if ($matchIndex -lt 0) {
+        return [pscustomobject]@{
+            Global = @($Lines)
+            Conditional = @()
+        }
+    }
+    $globalLines = if ($matchIndex -gt 0) { @($Lines[0..($matchIndex - 1)]) } else { @() }
+    return [pscustomobject]@{
+        Global = $globalLines
+        Conditional = @($Lines[$matchIndex..($Lines.Count - 1)])
+    }
+}
+
+function Get-SshdUnmanagedConditionalLines {
+    # Conditional entries this script does not own.  Options inside the managed
+    # block are written on purpose and must not raise a warning.
+    param([string[]]$Lines)
+
+    $result = New-Object System.Collections.Generic.List[string]
+    $insideManagedBlock = $false
+    foreach ($line in @($Lines)) {
+        if ($line -eq $script:ManagedUserBlockBegin) { $insideManagedBlock = $true; continue }
+        if ($line -eq $script:ManagedUserBlockEnd) { $insideManagedBlock = $false; continue }
+        if ($insideManagedBlock) { continue }
+        $result.Add($line)
+    }
+    return @($result)
+}
+
 function Set-SshdOption {
+    # Writes a global option at the top of the file (first occurrence wins) and
+    # leaves a same-named option inside a Match block untouched so an operator
+    # keeps whatever they configured there.
     param([string]$File, [string]$Key, [string]$Value)
     if (-not (Test-Path -LiteralPath $File -PathType Leaf)) {
         throw "sshd_config not found, refusing to skip option '$Key': $File"
     }
-    $lines = @([IO.File]::ReadAllLines($File))
+    $sections = Get-SshdConfigSections -Lines @([IO.File]::ReadAllLines($File))
     $pattern = "^\s*$([regex]::Escape($Key))\s+"
-    $kept = @($lines | Where-Object { $_ -notmatch $pattern })
+    $kept = @($sections.Global | Where-Object { $_ -notmatch $pattern })
 
-    Write-SshdConfigLines -File $File -Lines (@("$Key $Value") + $kept)
+    $conditionalMatches = @(
+        Get-SshdUnmanagedConditionalLines -Lines $sections.Conditional |
+            Where-Object { $_ -match $pattern }
+    )
+    if ($conditionalMatches.Count) {
+        Write-Warn "sshd_config sets '$Key' inside a Match block; the global '$Key $Value' is the one in effect."
+    }
+
+    Write-SshdConfigLines -File $File -Lines (@("$Key $Value") + $kept + $sections.Conditional)
 }
 
 function Remove-SshdOption {
-    param([string]$File, [string]$Key)
+    # Disables a global option by commenting it out instead of deleting it, so
+    # the previous value stays visible and can be restored by hand.  A
+    # same-named option inside a Match block is left untouched.
+    # -Discard removes the option without leaving a comment; it is meant for
+    # options the caller rewrites immediately (an old alias, for example), where
+    # a comment would only add noise on every run.
+    param([string]$File, [string]$Key, [switch]$Discard)
     if (-not (Test-Path -LiteralPath $File -PathType Leaf)) {
         throw "sshd_config not found, refusing to remove option '$Key': $File"
     }
+    $sections = Get-SshdConfigSections -Lines @([IO.File]::ReadAllLines($File))
     $pattern = "^\s*$([regex]::Escape($Key))(?:\s|$)"
-    $lines = @([IO.File]::ReadAllLines($File))
-    $kept = @($lines | Where-Object { $_ -notmatch $pattern })
-    if ($kept.Count -ne $lines.Count) {
-        Write-SshdConfigLines -File $File -Lines $kept
+    $commentPrefix = "$script:DisabledOptionCommentPrefix$Key "
+
+    $updated = New-Object System.Collections.Generic.List[string]
+    $disabled = 0
+    # One comment per option keeps the original value visible and keeps the
+    # file stable: a later run finds nothing active to disable and adds nothing.
+    $alreadyRecorded = @(
+        $sections.Global | Where-Object { $_.StartsWith($commentPrefix, [StringComparison]::Ordinal) }
+    ).Count -gt 0
+    foreach ($line in @($sections.Global)) {
+        if ($line -match $pattern) {
+            $disabled++
+            if (-not $Discard -and -not $alreadyRecorded) { $updated.Add("$commentPrefix$line") }
+            continue
+        }
+        $updated.Add($line)
+    }
+
+    $conditionalMatches = @(
+        Get-SshdUnmanagedConditionalLines -Lines $sections.Conditional |
+            Where-Object { $_ -match $pattern }
+    )
+    if ($conditionalMatches.Count) {
+        Write-Warn "sshd_config sets '$Key' inside a Match block; leaving that entry untouched."
+    }
+
+    if ($disabled -gt 0) {
+        Write-SshdConfigLines -File $File -Lines (@($updated) + $sections.Conditional)
     }
 }
 
@@ -1415,14 +2337,22 @@ function Set-ManagedSshdConfig {
     param([string]$File, [int]$Port, [string[]]$UserNames)
 
     Remove-SshdOption -File $File -Key 'ListenAddress'
-    Set-SshdOption -File $File -Key 'AddressFamily' -Value 'inet'
+    # sshd listens on both families; the firewall rule restrict both to the
+    # tailnet instead of hiding the IPv6 listener behind AddressFamily inet.
+    Set-SshdOption -File $File -Key 'AddressFamily' -Value 'any'
     Set-SshdOption -File $File -Key 'Port' -Value $Port
     Set-SshdOption -File $File -Key 'PasswordAuthentication' -Value 'no'
 
-    Remove-SshdOption -File $File -Key 'ChallengeResponseAuthentication'
+    # ChallengeResponseAuthentication is a deprecated alias.  Modern Windows
+    # OpenSSH uses KbdInteractiveAuthentication, so remove the old alias rather
+    # than writing a directive that newer servers may reject.
+    Remove-SshdOption -File $File -Key 'ChallengeResponseAuthentication' -Discard
     Set-SshdOption -File $File -Key 'KbdInteractiveAuthentication' -Value 'no'
-    Set-SshdOption -File $File -Key 'ChallengeResponseAuthentication' -Value 'no'
     Set-SshdOption -File $File -Key 'PubkeyAuthentication' -Value 'yes'
+    Set-SshdOption -File $File -Key 'PermitRootLogin' -Value 'prohibit-password'
+    Set-SshdOption -File $File -Key 'AllowTcpForwarding' -Value 'no'
+    Set-SshdOption -File $File -Key 'AllowAgentForwarding' -Value 'no'
+    Set-SshdOption -File $File -Key 'PermitTunnel' -Value 'no'
     Remove-SshdOption -File $File -Key 'DenyUsers'
     Remove-SshdOption -File $File -Key 'DenyGroups'
     Remove-SshdOption -File $File -Key 'AllowGroups'
@@ -1448,62 +2378,22 @@ function Repair-SshdConfigFromDefault {
     }
     Copy-Item -LiteralPath $TemplatePath -Destination $ConfigPath -Force -ErrorAction Stop
     Set-ManagedSshdConfig -File $ConfigPath -Port $Port -UserNames $UserNames
+    Set-SshdConfigAcl -Path $ConfigPath
     return $backup
 }
 
-function Start-OrRestartSshdService {
-    $service = Get-Service -Name sshd -ErrorAction Stop
-    if ($service.Status -eq 'Running') {
-        Restart-Service -Name sshd -ErrorAction Stop
-    } else {
-        Start-Service -Name sshd -ErrorAction Stop
-    }
-}
-
-function Enable-AuthorizedKeysAclRepairAccess {
-    param(
-        [string]$Path,
-        [switch]$Container
-    )
-
-    # A previous run may have removed the launching administrator from the
-    # DACL before it could set the final owner.  Temporarily make the built-in
-    # Administrators group the owner so an elevated administrator or SYSTEM
-    # can repair and rerun the setup.
-    & takeown.exe /F $Path /A | Out-Null
-    Assert-NativeCommandSucceeded "take ownership for ACL repair: $Path"
-
-    $rights = if ($Container) { '(OI)(CI)(F)' } else { '(F)' }
-    & icacls.exe $Path /grant "*S-1-5-32-544:$rights" | Out-Null
-    Assert-NativeCommandSucceeded "grant Administrators ACL repair access: $Path"
-}
-
-function Set-RestrictedAdministratorsAuthorizedKeysAcl {
-    param([string]$Path)
-
-    & icacls.exe $Path /reset | Out-Null
-    Assert-NativeCommandSucceeded 'reset administrators-authorized-keys ACL'
-    & icacls.exe $Path /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null
-    Assert-NativeCommandSucceeded 'grant administrators-authorized-keys ACL'
-    & icacls.exe $Path '/inheritance:r' | Out-Null
-    Assert-NativeCommandSucceeded 'disable administrators-authorized-keys ACL inheritance'
-    & icacls.exe $Path /setowner '*S-1-5-32-544' | Out-Null
-    Assert-NativeCommandSucceeded 'set administrators-authorized-keys owner'
-}
-
 function Set-AuthorizedKeys {
-    if (-not $SshPublicKeys -or $SshPublicKeys.Count -eq 0) {
-        throw '$SshPublicKeys is empty; refusing to disable password authentication without a public key'
-    }
+    Assert-SshPublicKeyConfiguration
 
     $authFile = $SshTargetAuthorizedKeysFile
     $authDir = Split-Path -Parent $authFile
     if (-not (Test-Path -LiteralPath $authDir -PathType Container)) {
         New-Item -ItemType Directory -Path $authDir -Force | Out-Null
     }
+    Set-SshDirectoryAcl -Path $authDir
 
     if (-not (Test-Path $authFile)) { New-Item -ItemType File -Path $authFile -Force | Out-Null }
-    Enable-AuthorizedKeysAclRepairAccess -Path $authFile
+    Grant-SshPathAclRepairAccess -Path $authFile
 
     $existing = @(Get-Content -LiteralPath $authFile -ErrorAction SilentlyContinue)
     $added = 0
@@ -1514,37 +2404,13 @@ function Set-AuthorizedKeys {
         $existing += $line
         $added++
     }
-    Set-Content -LiteralPath $authFile -Value $existing -Encoding ASCII -ErrorAction Stop
+    Write-TextFileAtomic -Path $authFile -Lines @($existing) -Encoding ([System.Text.Encoding]::ASCII)
 
-    # Finalize the file first.  The directory keeps the temporary repair ACE
-    # until the child no longer needs to be opened by this process.
-    Set-RestrictedAdministratorsAuthorizedKeysAcl -Path $authFile
+    Set-RestrictedSshPathAcl -Path $authFile
     Assert-AuthorizedKeysReady -File $authFile
+    Assert-SshDirectoryAclReady -Path $authDir
 
     Write-Log "authorized_keys configured ($authFile), $added key(s) added this run."
-}
-
-function Assert-RestrictedAdministratorsAuthorizedKeysAcl {
-    param([string]$Path)
-
-    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
-    if (-not $acl.AreAccessRulesProtected) { throw 'administrators_authorized_keys ACL inheritance is enabled' }
-    $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-    if ($ownerSid -ne 'S-1-5-32-544') { throw 'administrators_authorized_keys owner is not Administrators' }
-
-    $allowed = @('S-1-5-18', 'S-1-5-32-544')
-    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
-    if ($rules.Count -ne 2) { throw 'administrators_authorized_keys must have exactly two ACL entries' }
-    foreach ($rule in $rules) {
-        $sid = $rule.IdentityReference.Value
-        if ($sid -notin $allowed -or $rule.IsInherited) { throw 'administrators_authorized_keys has an unexpected ACL entry' }
-        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { throw 'administrators_authorized_keys has a non-Allow ACL entry' }
-        $fullControl = [Security.AccessControl.FileSystemRights]::FullControl
-        if (($rule.FileSystemRights -band $fullControl) -ne $fullControl) { throw 'administrators_authorized_keys ACL is not FullControl' }
-    }
-    foreach ($sid in $allowed) {
-        if (-not ($rules | Where-Object { $_.IdentityReference.Value -eq $sid })) { throw 'administrators_authorized_keys is missing a required ACL principal' }
-    }
 }
 
 function Assert-AuthorizedKeysReady {
@@ -1556,7 +2422,7 @@ function Assert-AuthorizedKeysReady {
         if ($existing -notcontains $key.Trim()) { throw "configured public key is missing: $(($key -split '\s+')[-1])" }
     }
 
-    Assert-RestrictedAdministratorsAuthorizedKeysAcl -Path $File
+    Assert-RestrictedSshPathAcl -Path $File -Label $File
 }
 
 function Enable-X11Forwarding {
@@ -1565,56 +2431,20 @@ function Enable-X11Forwarding {
         Write-Warn "$cfg not found (OpenSSH Server may not have started yet), skipping X11 config."
         return
     }
+    $configHashBefore = Get-FileContentHash -Path $cfg
     Write-Log "Enabling X11 forwarding ($cfg)..."
     Set-SshdOption -File $cfg -Key 'X11Forwarding' -Value 'yes'
     Set-SshdOption -File $cfg -Key 'X11UseLocalhost' -Value 'yes'
+    Set-SshdConfigAcl -Path $cfg
 
     Assert-SshdConfigValid
-    Restart-Service -Name sshd -ErrorAction Stop
+    Update-SshdServiceForConfigChange -ConfigPath $cfg -Port $SshPort -PreviousHash $configHashBefore
     Assert-SshdHealthy -Port $SshPort
 
     Write-Warn 'Native Windows has no built-in X server; to display remote GUI windows, install VcXsrv / Xming on the client.'
 }
 
-function Get-SshdExe {
-    # Validate with the binary that Start-Service will actually launch. PATH can
-    # contain a second OpenSSH installation with different defaults or features.
-    $serviceExe = Get-SshdServiceExecutable
-    if ($serviceExe) { return $serviceExe }
 
-    $candidate = Get-NativeSystemPath 'OpenSSH\sshd.exe'
-    if (Test-Path -LiteralPath $candidate) { return $candidate }
-
-    $cmd = Get-Command sshd.exe -ErrorAction SilentlyContinue
-    if (-not $cmd) { $cmd = Get-Command sshd -ErrorAction SilentlyContinue }
-    if ($cmd) { return $(if ($cmd.Path) { $cmd.Path } else { $cmd.Source }) }
-    return $null
-}
-
-function Get-SshdEffectiveValue {
-    param([string[]]$Config, [string]$Key)
-    foreach ($line in $Config) {
-        if ($line -match ("^" + [regex]::Escape($Key) + "\s+(.+)$")) { return $Matches[1].Trim() }
-    }
-    return $null
-}
-
-function Test-AdministratorAuthorizedKeysValue {
-    param([string]$Value)
-    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
-    $candidate = $Value.Trim()
-    if ($candidate -match '^"([^"]+)"$') {
-        $candidate = $Matches[1]
-    } elseif ($candidate.Contains('"')) {
-        return $false
-    }
-    $actual = $candidate.Replace('\', '/').TrimEnd('/').ToLowerInvariant()
-    $expected = @('__programdata__/ssh/administrators_authorized_keys')
-    if ($SshTargetAuthorizedKeysFile) {
-        $expected += $SshTargetAuthorizedKeysFile.Replace('\', '/').ToLowerInvariant()
-    }
-    return $actual -in $expected
-}
 
 function Assert-SshdEffectiveConfig {
     param([int]$Port, [string]$TailscaleIp)
@@ -1643,25 +2473,49 @@ function Assert-SshdEffectiveConfig {
         if ((Get-SshdEffectiveValue $effective 'pubkeyauthentication') -ne 'yes') {
             throw "effective PubkeyAuthentication is not yes for $userName"
         }
+        $permitRootLogin = Get-SshdEffectiveValue $effective 'permitrootlogin'
+        if ($permitRootLogin -notin @('prohibit-password', 'without-password')) {
+            throw "effective PermitRootLogin is not prohibit-password/without-password for $userName"
+        }
+        if ((Get-SshdEffectiveValue $effective 'allowtcpforwarding') -ne 'no') {
+            throw "effective AllowTcpForwarding is not no for $userName"
+        }
+        if ((Get-SshdEffectiveValue $effective 'allowagentforwarding') -ne 'no') {
+            throw "effective AllowAgentForwarding is not no for $userName"
+        }
+        if ((Get-SshdEffectiveValue $effective 'permittunnel') -ne 'no') {
+            throw "effective PermitTunnel is not no for $userName"
+        }
+        if ((Get-SshdEffectiveValue $effective 'x11forwarding') -ne 'yes') {
+            throw "effective X11Forwarding is not yes for $userName"
+        }
+        $allowUsers = @(((Get-SshdEffectiveValues -Config $effective -Key 'allowusers') -join ' ') -split '\s+' | Where-Object { $_ })
+        $expectedUsers = @(Get-SshConfigUserNames)
+        if ($allowUsers.Count -ne $expectedUsers.Count -or
+            @($expectedUsers | Where-Object { $allowUsers -notcontains $_ }).Count -ne 0) {
+            throw "effective AllowUsers is incorrect for ${userName}: $($allowUsers -join ' ')"
+        }
         $keyFile = Get-SshdEffectiveValue $effective 'authorizedkeysfile'
-        if (-not (Test-AdministratorAuthorizedKeysValue $keyFile)) {
+        if (-not (Test-AdministratorAuthorizedKeysValue -Value $keyFile -Path $SshTargetAuthorizedKeysFile)) {
             throw "effective AuthorizedKeysFile is incorrect for $($userName): $keyFile"
         }
     }
 }
 
-function Test-TailscaleFirewallRange {
-    param([object[]]$RemoteAddresses)
-    $normalized = @($RemoteAddresses | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() })
-    return $normalized.Count -eq 1 -and $normalized[0] -in @(
-        '100.64.0.0/10',
-        '100.64.0.0/255.192.0.0'
-    )
+
+function Assert-FirewallProfilesEnabled {
+    $profiles = @(Get-NetFirewallProfile -Profile Domain,Private,Public -ErrorAction Stop)
+    $disabled = @($profiles | Where-Object { -not [bool]$_.Enabled })
+    if ($disabled.Count) {
+        $names = @($disabled | ForEach-Object { $_.Name }) -join ', '
+        throw "Windows Firewall is disabled for profile(s): $names"
+    }
 }
 
 function Assert-SshFirewallReady {
     param([int]$Port)
 
+    Assert-FirewallProfilesEnabled
     $rule = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction Stop
     if ($rule.Enabled -ne 'True' -or $rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Allow') {
         throw 'OpenSSH firewall rule is not an enabled inbound allow rule'
@@ -1676,37 +2530,15 @@ function Assert-SshFirewallReady {
     $addressFilters = @($rule | Get-NetFirewallAddressFilter -ErrorAction Stop)
     $remoteAddresses = @($addressFilters | ForEach-Object RemoteAddress)
     if (-not (Test-TailscaleFirewallRange $remoteAddresses)) {
-        throw "OpenSSH firewall rule is not limited to 100.64.0.0/10: $($remoteAddresses -join ', ')"
+        $expected = (Get-TailscaleFirewallRanges) -join ', '
+        throw "OpenSSH firewall rule is not limited to the tailnet ranges ($expected): $($remoteAddresses -join ', ')"
+    }
+    $exposureProblems = @(Get-SshFirewallExposureProblems -Port $Port -ManagedRuleName 'OpenSSH-Server-In-TCP')
+    if ($exposureProblems.Count -and -not $script:AllowPublicSshExposure) {
+        throw "Other firewall rules expose TCP $Port beyond the tailnet: $($exposureProblems -join '; ')"
     }
 }
 
-function Assert-SshBanner {
-    param([string]$Address, [int]$Port, [int]$TimeoutMs = 5000)
-
-    $client = New-Object Net.Sockets.TcpClient
-    $stream = $null
-    $reader = $null
-    $async = $null
-    try {
-        $async = $client.BeginConnect($Address, $Port, $null, $null)
-        if (-not $async.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) {
-            throw "SSH connection to $Address`:$Port timed out"
-        }
-        $client.EndConnect($async)
-        $stream = $client.GetStream()
-        $stream.ReadTimeout = $TimeoutMs
-        $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::ASCII, $false, 1024, $true)
-        $banner = $reader.ReadLine()
-        if ($banner -notmatch '^SSH-(?:2\.0|1\.99)-') {
-            throw "unexpected SSH protocol banner from $Address`:$Port`: $banner"
-        }
-    } finally {
-        if ($reader) { $reader.Dispose() }
-        if ($stream) { $stream.Dispose() }
-        if ($async -and $async.AsyncWaitHandle) { $async.AsyncWaitHandle.Close() }
-        $client.Dispose()
-    }
-}
 
 function Assert-SshServerReady {
     param([int]$Port, [string]$TailscaleIp)
@@ -1714,9 +2546,25 @@ function Assert-SshServerReady {
     Assert-SshdEffectiveConfig -Port $Port -TailscaleIp $TailscaleIp
     $authFile = $SshTargetAuthorizedKeysFile
     Assert-AuthorizedKeysReady -File $authFile
+    Assert-SshDirectoryAclReady -Path (Split-Path -Parent $authFile)
+    Assert-SshdConfigAclReady -Path (Join-Path $env:ProgramData 'ssh\sshd_config')
     Assert-SshdHealthy -Port $Port
     Assert-SshFirewallReady -Port $Port
     Assert-SshBanner -Address $TailscaleIp -Port $Port
+
+    # sshd listens on both families now, so verify the IPv6 path too when
+    # Tailscale handed this node an address for it.
+    $ipv6 = Get-TailscaleIpAddress -Exe (Get-TailscaleExe) -Family 6
+    if ($ipv6) {
+        if (-not (Test-TailscaleIPv6 $ipv6)) {
+            throw "Tailscale returned an unexpected IPv6 address: $ipv6"
+        }
+        Assert-SshBanner -Address $ipv6 -Port $Port
+        Write-Log "SSH also answers on the Tailscale IPv6 address $ipv6"
+    } else {
+        Write-Warn 'This node has no Tailscale IPv6 address; only the IPv4 listener could be verified.'
+    }
+
     $finalTailscaleIp = Assert-TailscaleReady -Attempts 3 -DelaySeconds 1
     if ($finalTailscaleIp -ne $TailscaleIp) {
         throw "Tailscale IPv4 address changed during setup ($TailscaleIp -> $finalTailscaleIp)"
@@ -1732,25 +2580,283 @@ function Get-SshLoginText {
     ) -join "`n"
 }
 
+# ---------------------------------------------------------------------------
+# Configuration fingerprints and restart decisions
+# ---------------------------------------------------------------------------
+
+function Get-FileContentHash {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try {
+        return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
+    } catch {
+        return $null
+    }
+}
+
+function Get-SshdRestartDecision {
+    # Windows OpenSSH has no reload, and restarting sshd interrupts live
+    # sessions, so only touch the service when something really changed.
+    param([string]$ConfigPath, [int]$Port, [AllowNull()][string]$PreviousHash)
+
+    $service = Get-Service -Name sshd -ErrorAction SilentlyContinue
+    if (-not $service -or $service.Status -ne 'Running') { return 'Start' }
+
+    $currentHash = Get-FileContentHash -Path $ConfigPath
+    if (-not $PreviousHash -or -not $currentHash -or $currentHash -ne $PreviousHash) { return 'Restart' }
+    if ((Get-TcpPortListenerState -Port $Port) -ne 'Sshd') { return 'Restart' }
+
+    # The listener must have started after the last write to the config file,
+    # otherwise it may be running with an older revision of it.
+    try {
+        $listener = Get-TcpPortListenerProcesses -Port $Port |
+            Sort-Object StartTime | Select-Object -First 1
+        $configItem = Get-Item -LiteralPath $ConfigPath -ErrorAction Stop
+        if ($listener -and $listener.StartTime -and $configItem -and $listener.StartTime -gt $configItem.LastWriteTime) {
+            return 'Skip'
+        }
+    } catch {}
+    return 'Restart'
+}
+
+function Update-SshdServiceForConfigChange {
+    param([string]$ConfigPath, [int]$Port, [AllowNull()][string]$PreviousHash)
+
+    switch (Get-SshdRestartDecision -ConfigPath $ConfigPath -Port $Port -PreviousHash $PreviousHash) {
+        'Start' {
+            Write-Log 'Starting the sshd service...'
+            Start-Service -Name sshd -ErrorAction Stop
+            return 'Started'
+        }
+        'Skip' {
+            Write-Log "sshd_config is unchanged and sshd already listens on TCP $Port; keeping the running service."
+            return 'Unchanged'
+        }
+        default {
+            Write-Log 'Restarting sshd to load the updated configuration...'
+            Restart-Service -Name sshd -ErrorAction Stop
+            return 'Restarted'
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# ACL application
+# ---------------------------------------------------------------------------
+
+function Grant-SshPathAclRepairAccess {
+    # A previous run may have removed the launching administrator from the DACL
+    # before it could set the final owner.  Temporarily make the built-in
+    # Administrators group the owner so an elevated administrator or SYSTEM can
+    # repair and rerun the setup.
+    param(
+        [string]$Path,
+        [switch]$Container
+    )
+
+    & takeown.exe /F $Path /A | Out-Null
+    Assert-NativeCommandSucceeded "take ownership for ACL repair: $Path"
+
+    $rights = if ($Container) { '(OI)(CI)(F)' } else { '(F)' }
+    & icacls.exe $Path /grant "*S-1-5-32-544:$rights" | Out-Null
+    Assert-NativeCommandSucceeded "grant Administrators ACL repair access: $Path"
+}
+
+function Set-RestrictedSshPathAcl {
+    # Final state for a file holding key material: no inheritance, owner is the
+    # built-in Administrators group, and only SYSTEM and Administrators have
+    # FullControl.
+    param(
+        [string]$Path,
+        [switch]$Container
+    )
+
+    $rights = if ($Container) { '(OI)(CI)(F)' } else { '(F)' }
+    & icacls.exe $Path /reset | Out-Null
+    Assert-NativeCommandSucceeded "reset ACL: $Path"
+    & icacls.exe $Path /grant:r "*S-1-5-18:$rights" "*S-1-5-32-544:$rights" | Out-Null
+    Assert-NativeCommandSucceeded "grant restricted ACL: $Path"
+    & icacls.exe $Path '/inheritance:r' | Out-Null
+    Assert-NativeCommandSucceeded "disable ACL inheritance: $Path"
+    & icacls.exe $Path /setowner '*S-1-5-32-544' | Out-Null
+    Assert-NativeCommandSucceeded "set ACL owner: $Path"
+}
+
+function Set-SshDirectoryAcl {
+    # The ssh directory stays readable for non-administrators because the
+    # OpenSSH client reads the system-wide ssh_config from it, but it must not
+    # be writable by them: a writable directory would let anyone plant files
+    # next to the managed key material.
+    param([string]$Path)
+
+    & takeown.exe /F $Path /A | Out-Null
+    Assert-NativeCommandSucceeded "take ownership of the SSH directory: $Path"
+    & icacls.exe $Path '/inheritance:r' | Out-Null
+    Assert-NativeCommandSucceeded "disable SSH directory ACL inheritance: $Path"
+    & icacls.exe $Path /grant:r '*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-11:(OI)(CI)(RX)' | Out-Null
+    Assert-NativeCommandSucceeded "apply SSH directory ACL: $Path"
+    & icacls.exe $Path /setowner '*S-1-5-32-544' | Out-Null
+    Assert-NativeCommandSucceeded "set SSH directory owner: $Path"
+}
+
+function Assert-RestrictedSshPathAcl {
+    param([string]$Path, [string]$Label)
+    $problems = @(Get-RestrictedSshPathAclProblems -Path $Path -Label $Label)
+    if ($problems.Count) { throw "$Label ACL is not restricted: $($problems -join '; ')" }
+}
+
+function Assert-SshDirectoryAclReady {
+    param([string]$Path)
+    $problems = @(Get-SshDirectoryAclProblems -Path $Path -Label $Path)
+    if ($problems.Count) { throw "SSH directory ACL is not restricted: $($problems -join '; ')" }
+}
+
+function Set-SshdConfigAcl {
+    param([string]$Path)
+    Set-RestrictedSshPathAcl -Path $Path
+    Assert-RestrictedSshPathAcl -Path $Path -Label $Path
+}
+
+function Assert-SshdConfigAclReady {
+    param([string]$Path)
+    Assert-RestrictedSshPathAcl -Path $Path -Label $Path
+}
+
+# ---------------------------------------------------------------------------
+# Reporting helpers
+# ---------------------------------------------------------------------------
+
+function Assert-SshBanner {
+    param([string]$Address, [int]$Port, [int]$TimeoutMs = 5000)
+    return Get-SshBanner -Address $Address -Port $Port -TimeoutMs $TimeoutMs
+}
+
+function Get-OpenSshInstallLogTail {
+    # The failure notification carries the tail of the OpenSSH install log so a
+    # remote operator sees the DISM output that caused the failure.
+    param([int]$MaxChars = 12000)
+
+    $path = $script:OpenSshInstallLog
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    try {
+        $text = [IO.File]::ReadAllText($path).Trim()
+    } catch {
+        return "log unreadable: $($_.Exception.Message)"
+    }
+    if (-not $text) { return $null }
+    if ($text.Length -gt $MaxChars) { $text = '...' + $text.Substring($text.Length - $MaxChars) }
+    return $text
+}
+
+function Test-FirewallPortFilterCoversPort {
+    param([AllowNull()]$Filter, [int]$Port)
+    if (-not $Filter) { return $false }
+    $protocol = [string]$Filter.Protocol
+    if ($protocol -notin @('TCP', 'Any', '6', '256')) { return $false }
+    $localPort = [string]$Filter.LocalPort
+    if ([string]::IsNullOrWhiteSpace($localPort)) { return $false }
+    if ($localPort -in @('Any', '*')) { return $true }
+    foreach ($part in ($localPort -split ',')) {
+        $value = $part.Trim()
+        if ($value -eq [string]$Port) { return $true }
+        if ($value -match '^(\d+)\s*-\s*(\d+)$' -and $Port -ge [int]$Matches[1] -and $Port -le [int]$Matches[2]) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Get-SshFirewallExposureProblems {
+    # Audits every enabled inbound allow rule and reports the ones that expose
+    # the SSH port to something wider than the tailnet, so an unrelated rule
+    # cannot silently publish the port this script just configured.
+    param([int]$Port, [string]$ManagedRuleName)
+
+    $problems = New-Object System.Collections.Generic.List[string]
+    try {
+        $rules = @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -ErrorAction Stop)
+    } catch {
+        $problems.Add("firewall audit could not enumerate inbound rules: $($_.Exception.Message)")
+        return @($problems)
+    }
+
+    foreach ($rule in $rules) {
+        if ($ManagedRuleName -and $rule.Name -eq $ManagedRuleName) { continue }
+
+        $coversPort = $false
+        foreach ($filter in @($rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue)) {
+            if (Test-FirewallPortFilterCoversPort -Filter $filter -Port $Port) { $coversPort = $true; break }
+        }
+        if (-not $coversPort) { continue }
+
+        $remoteAddresses = @(
+            $rule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue |
+                ForEach-Object { $_.RemoteAddress }
+        )
+        if (Test-TailscaleFirewallRange $remoteAddresses) { continue }
+        $problems.Add("$($rule.DisplayName) [$($rule.Name)] allows TCP $Port from $(@($remoteAddresses) -join ', ')")
+    }
+    return @($problems)
+}
+
+
+# ---------------------------------------------------------------------------
+# 6. Orchestration and result reporting
+# ---------------------------------------------------------------------------
+
+function Get-SetupContextLines {
+    # Facts about the run that belong in the report on every outcome: account
+    # state changes, firewall audit findings and preserved Tailscale options.
+    $lines = New-Object System.Collections.Generic.List[string]
+    if ($script:SshTargetUserName) {
+        $lines.Add("Built-in Administrator account ($($script:SshTargetUserName)): $script:SshAdministratorState")
+    }
+    if ($script:TailscalePrefsReset) {
+        $lines.Add('Tailscale: previous tailscale up options were reset (--reset)')
+    } elseif ($script:TailscalePreservedPrefs) {
+        $lines.Add("Tailscale: kept existing tailscale up options ($($script:TailscalePreservedPrefs))")
+    }
+    foreach ($exposure in @($script:SshFirewallExposureProblems)) {
+        $lines.Add("Firewall audit: $exposure")
+    }
+    return @($lines)
+}
+
+function Get-SetupUserList {
+    try {
+        return (Get-SshConfigUserNames) -join ', '
+    } catch {
+        return '<unresolved>'
+    }
+}
+
 function Invoke-Setup {
+    param([switch]$ResetPrefs, [switch]$AllowPublicSshExposure)
+
     $FailedSteps.Clear()
+    $script:AllowPublicSshExposure = [bool]$AllowPublicSshExposure
     $script:ValidatedTailscaleIp = $null
     $script:OpenSshRestartNeeded = $false
+    $script:SshAdministratorState = 'unknown'
+    $script:SshFirewallExposureProblems = @()
+    $script:TailscalePreservedPrefs = $null
+    $script:TailscalePrefsReset = [bool]$ResetPrefs
     $tgConfig = if ($TgBotToken -and $TgChatId) {
         @{ Token = $TgBotToken; ChatId = $TgChatId }
     } else { $null }
 
     Write-Log 'Starting configuration (platform: Windows OpenSSH over Tailscale)'
     try {
+        Invoke-RequiredStep 'Validate SSH public keys' { Assert-SshPublicKeyConfiguration }
         Invoke-RequiredStep 'Enable and validate SSH target accounts' { Initialize-SshTargetUsers }
+        Invoke-RequiredStep 'Configure target-user public keys' { Set-AuthorizedKeys }
         Invoke-RequiredStep 'Install Tailscale' { Install-Tailscale }
         Invoke-RequiredStep 'Tailscale service autostart' { Enable-TailscaleService }
-        Invoke-RequiredStep 'Tailscale login' { Connect-Tailscale -AuthKey $TsAuthKey }
+        Invoke-RequiredStep 'Tailscale login' { Connect-Tailscale -AuthKey $TsAuthKey -ResetPrefs:$ResetPrefs }
         Invoke-RequiredStep 'Validate Tailscale readiness' {
             $script:ValidatedTailscaleIp = Assert-TailscaleReady
         }
         Invoke-RequiredStep 'Enable OpenSSH Server' { Enable-OpenSSHServer }
-        Invoke-RequiredStep 'Configure target-user public keys' { Set-AuthorizedKeys }
         Invoke-RequiredStep 'Enable X11 forwarding' { Enable-X11Forwarding }
         Invoke-RequiredStep 'Validate SSH server readiness' {
             Assert-SshServerReady -Port $SshPort -TailscaleIp $script:ValidatedTailscaleIp
@@ -1780,6 +2886,12 @@ SSH is still ready. Log in from another machine with a matching private key:
 $loginLine
 "@
         } else { '' }
+        $contextLines = @(Get-SetupContextLines)
+        $contextSection = if ($contextLines.Count) { ($contextLines -join "`n") + "`n" } else { '' }
+        # The docs promise the tail of the install log in the failure message:
+        # the DISM output is what identifies a failed capability install.
+        $logTail = Get-OpenSshInstallLogTail -MaxChars 12000
+        $logSection = if ($logTail) { "`nOpenSSH install log (tail):`n$logTail`n" } else { '' }
         $statusLabel = if ($rebootRequired) { '[REBOOT REQUIRED]' } else { '[FAILED]' }
         $detailLabel = if ($rebootRequired) { 'Details' } else { 'Failure' }
         $restartNote = if ($script:OpenSshRestartNeeded -and -not $rebootRequired) {
@@ -1788,11 +2900,12 @@ $loginLine
         $failureMessage = @"
 $statusLabel Windows OpenSSH server setup
 Host: $env:COMPUTERNAME (Windows)
-Users: $((Get-SshConfigUserNames) -join ', ')
-$($detailLabel):
+Users: $(Get-SetupUserList)
+$contextSection$($detailLabel):
 - $failureText
 $restartNote
 $sshLoginDetails
+$logSection
 "@
         if ($tgConfig -and -not (Send-Telegram -Config $tgConfig -Text $failureMessage)) {
             Write-Warn 'Telegram failure notification could not be delivered.'
@@ -1803,23 +2916,26 @@ $sshLoginDetails
 
     $publicIp = Get-PublicIp
     $loginLine = Get-SshLoginText -Port $SshPort -TailscaleIp $script:ValidatedTailscaleIp
+    $contextLines = @(Get-SetupContextLines)
     Write-Host ''
     Write-Host '==================== Summary ====================' -ForegroundColor Green
     Write-Log "This machine's Tailscale IP: $script:ValidatedTailscaleIp"
     Write-Log "Server-side SSH readiness checks passed: $loginLine"
+    foreach ($contextLine in $contextLines) { Write-Log $contextLine }
     Write-Warn 'This is Windows OpenSSH over Tailscale; no Tailscale SSH badge is expected.'
     $restartNote = if ($script:OpenSshRestartNeeded) {
         'Windows requested a restart after OpenSSH installation. SSH checks passed; restart at a convenient time and rerun SETUP.ps1.'
     } else { '' }
     if ($restartNote) { Write-Warn $restartNote }
 
+    $contextSection = if ($contextLines.Count) { ($contextLines -join "`n") + "`n" } else { '' }
     $successMessage = @"
 [READY] Windows OpenSSH server-side checks passed
 Host: $env:COMPUTERNAME (Windows)
-Users: $((Get-SshConfigUserNames) -join ', ')
+Users: $(Get-SetupUserList)
 Tailscale IP: $script:ValidatedTailscaleIp
 Public IP: $(if ($publicIp) { $publicIp } else { 'pending' })
-$restartNote
+$contextSection$restartNote
 
 Log in from another machine with a matching private key:
 $loginLine
@@ -1839,5 +2955,5 @@ Note: Windows uses standard OpenSSH, so the Tailscale Machines page will not sho
 }
 
 if ($LibraryOnly) { return }
-$setupExitCode = Invoke-Setup
+$setupExitCode = Invoke-Setup -ResetPrefs:$ResetTailscalePrefs -AllowPublicSshExposure:$AllowPublicSshExposure
 exit $setupExitCode
