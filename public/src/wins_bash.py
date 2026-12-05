@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Windows 文件备份工具。"""
+"""自动备份工具-windows版本"""
 
 import argparse
 import copy
@@ -65,6 +65,12 @@ def format_elapsed(started):
 def task_label(label):
     if label == 'screenshots':
         return '截图'
+    if label == 'sticky_notes':
+        return '便签'
+    if label == 'notepad_session':
+        return '记事本会话'
+    if label == 'wins_data':
+        return 'AutoBackup 数据'
     if label == 'specified':
         return '指定文件'
     match = re.fullmatch(r'disk_(.+)_(docs|configs)', label)
@@ -89,7 +95,10 @@ def log_stage(record):
         return '上传'
     if 'archive' in function or function in ('zip_backup_folder', 'split_large_file', 'split_large_directory'):
         return '归档'
-    if any(word in function for word in ('collect', 'copy', 'backup_disk', 'backup_windows', 'backup_screenshots')):
+    if any(word in function for word in ('collect', 'copy', 'backup_disk', 'backup_windows',
+                                         'backup_screenshots', 'backup_app_state',
+                                         'backup_sticky_notes',
+                                         'backup_notepad')):
         return '收集'
     if 'state' in function:
         return '状态'
@@ -186,6 +195,26 @@ def load_optional_dependencies():
 
 
 class BackupConfig:
+    UPLOAD_MAX_ATTEMPTS = 5
+    CLIPBOARD_MAX_CONTENT_LENGTH = 64 * 1024
+    WORKER_JOIN_TIMEOUT = 10
+
+    def __init__(self):
+        self.BACKUP_ROOT = type(self).BACKUP_ROOT
+        self._derive_paths()
+        self._derived_initialized = True
+
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value)
+        if name == 'BACKUP_ROOT' and getattr(self, '_derived_initialized', False):
+            self._derive_paths()
+
+    def _derive_paths(self):
+        self.STAGING_ROOT = os.path.join(self.BACKUP_ROOT, 'staging')
+        self.ARTIFACT_ROOT = os.path.join(self.BACKUP_ROOT, 'artifacts')
+        self.STATE_FILE = os.path.join(self.BACKUP_ROOT, 'backup_state.json')
+        self.THRESHOLD_FILE = os.path.join(self.BACKUP_ROOT, 'next_backup_time.txt')
+        self.LOG_FILE = os.path.join(self.BACKUP_ROOT, 'backup.log')
     """备份配置类"""
     
     # 调试配置
@@ -200,12 +229,12 @@ class BackupConfig:
     RETRY_DELAY = 30  # 重试等待时间（秒）
     UPLOAD_TIMEOUT = 3600  # 上传超时时间（秒）
     MAX_SERVER_RETRIES = 2  # 每个服务器最多尝试次数
-    FILE_DELAY_AFTER_UPLOAD = 1  # 上传后等待文件释放的时间（秒）
     FILE_DELETE_RETRY_COUNT = 3  # 文件删除重试次数
     FILE_DELETE_RETRY_DELAY = 2  # 文件删除重试等待时间（秒）
     
     # 监控配置
-    BACKUP_INTERVAL = 7 * 24 * 60 * 60  # 备份间隔时间：7天（单位：秒）
+    BACKUP_INTERVAL = 24 * 60 * 60  # 完整备份间隔：1天（单位：秒）
+    APP_STATE_BACKUP_INTERVAL = 3 * 60 * 60  # 便签和记事本会话备份间隔：3小时
     CLIPBOARD_INTERVAL = 1200  # JTB备份间隔时间（20分钟，单位：秒）
     CLIPBOARD_CHECK_INTERVAL = 3  # JTB检查间隔（秒）
     CLIPBOARD_UPLOAD_CHECK_INTERVAL = 30  # JTB上传检查间隔（秒）
@@ -214,15 +243,12 @@ class BackupConfig:
     CLIPBOARD_ERROR_WAIT = 60  # JTB监控连续错误等待时间（秒）
     BACKUP_CHECK_INTERVAL = 3600  # 备份检查间隔（秒，每小时检查一次）
     ERROR_RETRY_DELAY = 60  # 发生错误时重试等待时间（秒）
-    MAIN_ERROR_RETRY_DELAY = 300  # 主程序错误重试等待时间（秒，5分钟）
     
     # 文件操作配置
     SCAN_TIMEOUT = 1200  # 扫描目录超时时间（秒）
     FILE_RETRY_COUNT = 3  # 文件访问重试次数
     FILE_RETRY_DELAY = 5  # 文件重试等待时间（秒）
     COPY_CHUNK_SIZE = 1024 * 1024  # 文件复制块大小（1MB，提高性能）
-    PROGRESS_INTERVAL = 10  # 进度显示间隔（秒）
-    PROGRESS_LOG_INTERVAL = 10  # 每N个文件记录一次进度
     
     # 磁盘空间检查
     MIN_FREE_SPACE = 1024 * 1024 * 1024  # 最小可用空间（1GB）
@@ -250,6 +276,11 @@ class BackupConfig:
     _PACKAGES_DIR = os.path.join(_LOCAL_APPDATA, 'Packages')
     STICKY_NOTES_RELATIVE_PATH = (
         r"AppData\Local\Packages\Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe\LocalState\plum.sqlite"
+    )
+    STICKY_NOTES_ENABLED = True
+    NOTEPAD_SESSION_ENABLED = True
+    NOTEPAD_PACKAGE_RELATIVE_PATH = (
+        r"AppData\Local\Packages\Microsoft.WindowsNotepad_8wekyb3d8bbwe"
     )
     try:
         if os.path.isdir(_PACKAGES_DIR):
@@ -292,7 +323,6 @@ class BackupConfig:
     # 指定要直接复制的目录和文件（相对于用户主目录 %USERPROFILE%）
     WINDOWS_SPECIFIC_DIRS = [
         DESKTOP_RELATIVE_PATH,  # 桌面目录（自动检测）
-        STICKY_NOTES_RELATIVE_PATH,  # 便签数据库（自动检测包名，失败则使用默认路径）
         ".ssh",  # SSH配置
         ".python_history",  # Python 历史记录文件
         ".node_repl_history",  # Node.js REPL 历史记录文件
@@ -411,6 +441,76 @@ def is_within(path, directory, include_root=False):
         return False
 
 
+def find_sticky_notes_database(user_root=None, configured_relative=None):
+    """返回当前用户的 Windows 便签 plum.sqlite，优先使用显式配置。"""
+    user_root = os.path.abspath(user_root or os.path.expandvars('%USERPROFILE%'))
+    candidates = []
+    if configured_relative:
+        candidates.append(configured_relative if os.path.isabs(configured_relative)
+                          else os.path.join(user_root, configured_relative))
+    default_relative = (
+        r"AppData\Local\Packages\Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe"
+        r"\LocalState\plum.sqlite"
+    )
+    candidates.append(os.path.join(user_root, default_relative))
+    packages = os.path.join(user_root, 'AppData', 'Local', 'Packages')
+    try:
+        entries = os.listdir(packages)
+    except OSError:
+        entries = []
+    exact = []
+    fallback = []
+    for entry in entries:
+        lowered = entry.casefold()
+        if lowered.startswith('microsoft.microsoftstickynotes_'):
+            exact.append(entry)
+        elif 'stickynotes' in lowered:
+            fallback.append(entry)
+    for entry in sorted(exact, reverse=True) + sorted(fallback, reverse=True):
+        candidates.append(os.path.join(packages, entry, 'LocalState', 'plum.sqlite'))
+
+    seen = set()
+    for candidate in candidates:
+        identity = os.path.normcase(os.path.realpath(os.path.abspath(candidate)))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+    return None
+
+
+def find_notepad_package_root(user_root=None, configured_relative=None):
+    """返回当前用户的新版 Windows 记事本包目录。"""
+    user_root = os.path.abspath(user_root or os.path.expandvars('%USERPROFILE%'))
+    candidates = []
+    if configured_relative:
+        candidates.append(configured_relative if os.path.isabs(configured_relative)
+                          else os.path.join(user_root, configured_relative))
+    candidates.append(os.path.join(
+        user_root,
+        r"AppData\Local\Packages\Microsoft.WindowsNotepad_8wekyb3d8bbwe",
+    ))
+    packages = os.path.join(user_root, 'AppData', 'Local', 'Packages')
+    try:
+        entries = os.listdir(packages)
+    except OSError:
+        entries = []
+    for entry in sorted(entries, reverse=True):
+        if entry.casefold().startswith('microsoft.windowsnotepad_'):
+            candidates.append(os.path.join(packages, entry))
+
+    seen = set()
+    for candidate in candidates:
+        identity = os.path.normcase(os.path.realpath(os.path.abspath(candidate)))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if os.path.isdir(candidate):
+            return os.path.abspath(candidate)
+    return None
+
+
 def file_digest(path):
     digest = hashlib.sha256()
     with open(path, 'rb') as stream:
@@ -446,7 +546,9 @@ def atomic_json(path, value):
 class CollectionResult:
     directory: str
     files: dict = field(default_factory=dict)
+    fingerprints: dict = field(default_factory=dict)
     errors: list = field(default_factory=list)
+    warnings: list = field(default_factory=list)
     skipped: int = 0
     timed_out: bool = False
 
@@ -463,12 +565,14 @@ class CollectionResult:
 class ArchiveResult:
     paths: list
     redundant_archive: str = None
+    split_directory: str = None
 
 
 @dataclass
 class SplitResult:
     paths: list
     split: bool = False
+    directory: str = None
 
 
 @dataclass
@@ -542,7 +646,12 @@ class SnapshotFileHandler(logging.FileHandler):
                 os.replace(self.baseFilename, target)
                 return target
             finally:
-                self.stream = self._open()
+                try:
+                    self.stream = self._open()
+                except Exception as exc:
+                    self.stream = None
+                    print('autobackup: failed to reopen log after snapshot: %s' % exc,
+                          file=sys.stderr)
         finally:
             self.release()
 
@@ -604,6 +713,13 @@ class BackupManager:
             raise RuntimeError("requests 尚未加载")
         for directory in (self.config.BACKUP_ROOT, self.config.STAGING_ROOT, self.config.ARTIFACT_ROOT):
             os.makedirs(directory, exist_ok=True)
+        self._backup_root_canonical = os.path.normcase(
+            os.path.realpath(os.path.abspath(self.config.BACKUP_ROOT)))
+        self._exclude_dirs = frozenset(
+            name.casefold() for name in self.config.EXCLUDE_INSTALL_DIRS)
+        self._exclude_keywords = frozenset(
+            name.casefold() for name in self.config.EXCLUDE_KEYWORDS)
+        self._pending_index = None
         # Infini Cloud 配置
         self.infini_url = "https://otaru.infini-cloud.net/dav/"
         self.infini_user = "macstar"  #infini-cloud-8
@@ -627,16 +743,28 @@ class BackupManager:
 
         username = getpass.getuser()
         user_prefix = username[:5] if username else 'user'
-        self.user_prefix = safe_label(user_prefix) + '_'
-        # 日志文件与归档使用相同的用户名前缀，避免多个用户共用时混淆。
+        user_label = safe_label(user_prefix)
+        self.user_prefix = user_label + '_'
+        # 运行日志统一使用“用户名前5字符_wins_”前缀，并兼容旧的无 wins 前缀文件名。
+        log_prefix = user_label + '_wins_'
         log_directory, log_name = os.path.split(self.config.LOG_FILE)
-        if not log_name.startswith(self.user_prefix):
-            self.config.LOG_FILE = os.path.join(log_directory, self.user_prefix + log_name)
+        if not log_name.startswith(log_prefix):
+            if log_name.startswith(self.user_prefix):
+                log_name = log_name[len(self.user_prefix):]
+            self.config.LOG_FILE = os.path.join(log_directory, log_prefix + log_name)
         self.config.INFINI_REMOTE_BASE_DIR = user_prefix + '_wins_backup'
         self.session = requests.Session()
-        self.session.verify = False
+        self.session.verify = True
         self.auth = HTTPBasicAuth(self.infini_user, self.infini_pass)
+        # GoFile API token（备选方案）：主 token 失败时回退到备用 token
         self.api_token = "hdgZFyRDVPmWYhZRAJVYciBAVCjCfjZl"
+        self.api_token_fallback = "9o0Su5ainOFK9fFxzLaiuRKPOxgaUmCm"
+        self.api_tokens = list(dict.fromkeys([
+            self.api_token,
+            self.api_token_fallback,
+            "mrzh7pc0Up0eeBhH9Yy8RCbOXEg3xSQH",
+            "z63HMixVGXceWW8heBKQaDqNrqTkp4p0",
+        ]))
 
         self.stop_event = threading.Event()
         self._state_lock = threading.RLock()
@@ -681,26 +809,245 @@ class BackupManager:
                 LOGGER.removeHandler(handler)
                 handler.close()
 
+    @staticmethod
+    def _state_key(path):
+        normalized = os.path.normcase(os.path.abspath(path)).replace(os.sep, '/')
+        return 'source:' + normalized
+
+    @staticmethod
+    def _path_fingerprint(path):
+        metadata = os.stat(path)
+        return {
+            'kind': 'file',
+            'size': metadata.st_size,
+            'mtime_ns': metadata.st_mtime_ns,
+            'sha256': file_digest(path),
+        }
+
+    @staticmethod
+    def _metadata_signature(path):
+        metadata = os.stat(path)
+        return {
+            'kind': 'file',
+            'size': metadata.st_size,
+            'mtime_ns': metadata.st_mtime_ns,
+        }
+
+    @staticmethod
+    def _entry_signature_matches(entry, signature):
+        if not isinstance(entry, dict) or not isinstance(signature, dict):
+            return False
+        return (
+            entry.get('kind') == signature.get('kind')
+            and entry.get('size') == signature.get('size')
+            and entry.get('mtime_ns') == signature.get('mtime_ns')
+        )
+
+    @staticmethod
+    def _entry_matches(entry, fingerprint):
+        if not isinstance(entry, dict) or not isinstance(fingerprint, dict):
+            return False
+        return (
+            entry.get('kind') == fingerprint.get('kind')
+            and entry.get('size') == fingerprint.get('size')
+            and entry.get('sha256') == fingerprint.get('sha256')
+        )
+
+    def _pending_contains(self, rel_key, fingerprint):
+        return any(self._entry_matches(entry, fingerprint)
+                   for entry in self._pending_entries(rel_key))
+
+    def _rebuild_pending_index(self):
+        index = {}
+        entries = self.state.get('pending', [])
+        failed_groups = {entry['group'] for entry in entries
+                         if entry.get('status') == 'failed'}
+        active_groups = {entry['group'] for entry in entries
+                         if entry.get('status') in ('pending', 'uploaded')
+                         and entry.get('group') not in failed_groups}
+        for group, pending in self.state.get('pending_archives', {}).items():
+            if not isinstance(pending, dict):
+                continue
+            if group not in active_groups:
+                continue
+            for rel_key, entry in pending.get('files', {}).items():
+                if isinstance(rel_key, str) and isinstance(entry, dict):
+                    index.setdefault(rel_key, []).append(entry)
+        return index
+
+    def _pending_entries(self, rel_key):
+        with self._state_lock:
+            if self._pending_index is None:
+                self._pending_index = self._rebuild_pending_index()
+            return list(self._pending_index.get(rel_key, ()))
+
+    def _pending_signature_contains(self, rel_key, signature):
+        return any(self._entry_signature_matches(entry, signature)
+                   for entry in self._pending_entries(rel_key))
+
+    def _source_change_status(self, rel_key, source_path, fingerprint=None):
+        """返回 (内容是否已备份或已在待上传归档中, 当前指纹)。"""
+        if fingerprint is not None:
+            with self._state_lock:
+                entry = self.state.get('files', {}).get(rel_key)
+            if self._entry_matches(entry, fingerprint):
+                return True, fingerprint
+            if self._pending_contains(rel_key, fingerprint):
+                return True, fingerprint
+            return False, fingerprint
+        signature = self._metadata_signature(source_path)
+        with self._state_lock:
+            entry = self.state.get('files', {}).get(rel_key)
+        if self._entry_signature_matches(entry, signature):
+            return True, dict(entry)
+        if self._pending_signature_contains(rel_key, signature):
+            return True, None
+        fingerprint = self._path_fingerprint(source_path)
+        if self._entry_matches(entry, fingerprint):
+            return True, fingerprint
+        if self._pending_contains(rel_key, fingerprint):
+            return True, fingerprint
+        return False, fingerprint
+
+    @staticmethod
+    def _promote_pending_archives(state, groups):
+        pending_archives = state.setdefault('pending_archives', {})
+        indexed_files = state.setdefault('files', {})
+        for group in groups:
+            pending = pending_archives.pop(group, None)
+            if not isinstance(pending, dict):
+                continue
+            recorded_at_ns = pending.get('created_at_ns', 0)
+            for rel_key, fingerprint in pending.get('files', {}).items():
+                if not isinstance(fingerprint, dict):
+                    continue
+                existing = indexed_files.get(rel_key, {})
+                if recorded_at_ns < existing.get('recorded_at_ns', 0):
+                    continue
+                updated = dict(fingerprint)
+                updated['recorded_at_ns'] = recorded_at_ns
+                indexed_files[rel_key] = updated
+
+    def _validate_pending_item(self, item, seen_ids):
+        if not isinstance(item, dict):
+            raise ValueError('invalid pending item')
+        required = ('id', 'group', 'kind', 'path', 'size', 'sha256', 'status')
+        if any(key not in item for key in required):
+            raise ValueError('pending item is missing required fields')
+        if not isinstance(item['id'], str) or not item['id']:
+            raise ValueError('pending item id is invalid')
+        if item['id'] in seen_ids:
+            raise ValueError('duplicate pending item id')
+        seen_ids.add(item['id'])
+        if not isinstance(item['group'], str) or not item['group']:
+            raise ValueError('pending item group is invalid')
+        if not isinstance(item['kind'], str) or not item['kind']:
+            raise ValueError('pending item kind is invalid')
+        if not isinstance(item['path'], str) or not item['path'] or os.path.isabs(item['path']):
+            raise ValueError('pending item path is invalid')
+        if (not isinstance(item['size'], int) or isinstance(item['size'], bool)
+                or item['size'] < 0):
+            raise ValueError('pending item size is invalid')
+        if (not isinstance(item['sha256'], str)
+                or re.fullmatch(r'[0-9a-fA-F]{64}', item['sha256']) is None):
+            raise ValueError('pending item sha256 is invalid')
+        if item['status'] not in ('pending', 'uploaded', 'failed'):
+            raise ValueError('pending item status is invalid')
+        item.setdefault('attempts', 0)
+        if (not isinstance(item['attempts'], int) or isinstance(item['attempts'], bool)
+                or item['attempts'] < 0):
+            raise ValueError('pending item attempts is invalid')
+        item.setdefault('last_error', None)
+        if item['last_error'] is not None and not isinstance(item['last_error'], str):
+            raise ValueError('pending item last_error is invalid')
+        path = os.path.join(self.config.ARTIFACT_ROOT, item['path'])
+        if not is_within(path, self.config.ARTIFACT_ROOT):
+            raise ValueError('pending item path escapes artifacts directory')
+
     def _load_state(self):
-        state = {'version': 1, 'next_backup': None, 'retry_after': None,
-                 'last_success': None, 'collection_complete': False, 'pending': []}
+        state = {
+            'version': 1,
+            'next_backup': None,
+            'retry_after': None,
+            'last_success': None,
+            'collection_complete': False,
+            'pending': [],
+            'files': {},
+            'pending_archives': {},
+            'orphaned_artifacts': [],
+            'cycle_archives': 0,
+            'next_app_state_backup': None,
+            'app_state_retry_after': None,
+            'last_app_state_success': None,
+            'app_state_collection_complete': False,
+            'app_state_archives': 0,
+        }
         if os.path.exists(self.config.STATE_FILE):
             with open(self.config.STATE_FILE, 'r', encoding='utf-8') as stream:
                 saved = json.load(stream)
             if not isinstance(saved, dict) or saved.get('version') != 1:
                 raise ValueError('备份状态文件格式无效；已保留原文件')
             state.update(saved)
+            # 旧状态文件没有归档计数：按 0 处理；归档计数只用于统计，不决定成功。
+            try:
+                state['cycle_archives'] = int(state.get('cycle_archives') or 0)
+                state['app_state_archives'] = int(state.get('app_state_archives') or 0)
+            except (TypeError, ValueError):
+                raise ValueError('备份状态文件格式无效；已保留原文件')
             if not isinstance(state['pending'], list):
                 raise ValueError('待上传清单无效')
+            seen_ids = set()
             for item in state['pending']:
-                path = os.path.join(self.config.ARTIFACT_ROOT, item['path'])
-                if not is_within(path, self.config.ARTIFACT_ROOT):
-                    raise ValueError('待上传清单包含越界路径')
-                if item['status'] not in ('pending', 'uploaded') or not item['group']:
-                    raise ValueError('待上传状态无效')
-            for name in ('next_backup', 'retry_after', 'last_success'):
+                self._validate_pending_item(item, seen_ids)
+            files = state.get('files')
+            pending_archives = state.get('pending_archives')
+            state['files'] = {
+                key: value for key, value in files.items()
+                if isinstance(key, str) and isinstance(value, dict)
+            } if isinstance(files, dict) else {}
+            pending_archives = {
+                key: value for key, value in pending_archives.items()
+                if isinstance(key, str) and isinstance(value, dict)
+                and isinstance(value.get('files'), dict)
+            } if isinstance(pending_archives, dict) else {}
+            pending_groups = {item['group'] for item in state['pending']}
+            state['pending_archives'] = {
+                key: value for key, value in pending_archives.items()
+                if key in pending_groups
+            }
+            orphaned = state.get('orphaned_artifacts')
+            if (not isinstance(orphaned, list)
+                    or any(not isinstance(item, str) or not item or os.path.isabs(item)
+                           for item in orphaned)):
+                raise ValueError('invalid orphaned artifact list')
+            state['orphaned_artifacts'] = list(dict.fromkeys(orphaned))
+            for relative in state['orphaned_artifacts']:
+                if not is_within(os.path.join(self.config.ARTIFACT_ROOT, relative),
+                                 self.config.ARTIFACT_ROOT):
+                    raise ValueError('orphaned artifact path escapes artifacts directory')
+            for archive_state in state['pending_archives'].values():
+                created_at_ns = archive_state.get('created_at_ns')
+                if (created_at_ns is not None
+                        and (not isinstance(created_at_ns, int)
+                             or isinstance(created_at_ns, bool) or created_at_ns < 0)):
+                    raise ValueError('invalid pending archive timestamp')
+                relative = archive_state.get('redundant_archive')
+                if relative is None:
+                    continue
+                if (not isinstance(relative, str) or not relative
+                        or os.path.isabs(relative)):
+                    raise ValueError('invalid redundant archive path')
+                if not is_within(os.path.join(self.config.ARTIFACT_ROOT, relative),
+                                  self.config.ARTIFACT_ROOT):
+                    raise ValueError('redundant archive path escapes artifacts directory')
+            for name in ('next_backup', 'retry_after', 'last_success',
+                         'next_app_state_backup', 'app_state_retry_after',
+                         'last_app_state_success'):
                 if state[name]:
-                    datetime.fromisoformat(state[name])
+                    try:
+                        datetime.fromisoformat(state[name])
+                    except (TypeError, ValueError):
+                        raise ValueError('invalid state timestamp') from None
         elif os.path.exists(self.config.THRESHOLD_FILE):
             try:
                 with open(self.config.THRESHOLD_FILE, 'r', encoding='utf-8') as stream:
@@ -714,6 +1061,7 @@ class BackupManager:
     def _commit_state(self, state):
         atomic_json(self.config.STATE_FILE, state)
         self.state = state
+        self._pending_index = None
 
     def update_state(self, **changes):
         with self._state_lock:
@@ -721,7 +1069,7 @@ class BackupManager:
             state.update(changes)
             self._commit_state(state)
 
-    def enqueue_files(self, paths, kind='backup'):
+    def enqueue_files(self, paths, kind='backup', file_records=None, redundant_archive=None):
         group = uuid.uuid4().hex
         entries = []
         for path in paths:
@@ -732,16 +1080,54 @@ class BackupManager:
                 'path': os.path.relpath(path, self.config.ARTIFACT_ROOT),
                 'size': os.path.getsize(path), 'sha256': file_digest(path),
                 'status': 'pending',
+                'attempts': 0, 'last_error': None,
             })
         with self._state_lock:
             state = copy.deepcopy(self.state)
-            existing = {item['path'] for item in state['pending']}
+            existing = {item['path'] for item in state['pending']
+                        if item['status'] != 'failed'}
             state['pending'].extend(item for item in entries if item['path'] not in existing)
+            if file_records:
+                archive_state = {
+                    'created_at': datetime.now().isoformat(timespec='seconds'),
+                    'created_at_ns': time.time_ns(),
+                    'files': copy.deepcopy(file_records),
+                }
+                if redundant_archive:
+                    if not is_within(redundant_archive, self.config.ARTIFACT_ROOT):
+                        raise ValueError('redundant archive must be inside artifacts')
+                    archive_state['redundant_archive'] = os.path.relpath(
+                        redundant_archive, self.config.ARTIFACT_ROOT)
+                state.setdefault('pending_archives', {})[group] = archive_state
             self._commit_state(state)
 
     def has_pending(self, kind=None):
         with self._state_lock:
-            return any(kind is None or item['kind'] == kind for item in self.state['pending'])
+            return any((kind is None or item['kind'] == kind)
+                       and item['status'] == 'pending'
+                       for item in self.state['pending'])
+
+    def _record_upload_failure(self, item, error):
+        max_attempts = max(1, int(getattr(self.config, 'UPLOAD_MAX_ATTEMPTS', 5)))
+        with self._state_lock:
+            state = copy.deepcopy(self.state)
+            updated = None
+            for entry in state['pending']:
+                if entry.get('id') != item['id']:
+                    continue
+                entry['attempts'] = int(entry.get('attempts', 0)) + 1
+                entry['last_error'] = str(error)[:500]
+                if entry['attempts'] >= max_attempts:
+                    entry['status'] = 'failed'
+                    DETAIL_LOGGER.error('upload item quarantined after %s attempts: %s',
+                                        entry['attempts'], entry['path'])
+                updated = dict(entry)
+                break
+            try:
+                self._commit_state(state)
+            except Exception:
+                DETAIL_LOGGER.exception('failed to persist upload attempt state')
+            return updated
 
     def process_pending_uploads(self, kind=None):
         if not self._upload_lock.acquire(blocking=False):
@@ -751,11 +1137,12 @@ class BackupManager:
         scope = kind or 'all'
         failed_kinds = set()
         try:
+            self._cleanup_orphaned_artifacts()
             with self._state_lock:
                 pending = copy.deepcopy(self.state['pending'])
             candidates = [item for item in pending
                           if (kind is None or item['kind'] == kind) and item['status'] == 'pending']
-            show_progress = any(item['kind'] == 'backup' for item in candidates)
+            show_progress = any(item['kind'] in ('backup', 'app_state') for item in candidates)
             if candidates:
                 log_event(logging.INFO, '上传', 'upload_start:' + scope,
                           '准备上传 %s 项（归档/分片/日志，共 %s）',
@@ -764,7 +1151,7 @@ class BackupManager:
             for item in pending:
                 if self.stop_event.is_set():
                     break
-                if (kind is not None and item['kind'] != kind) or item['status'] == 'uploaded':
+                if (kind is not None and item['kind'] != kind) or item['status'] != 'pending':
                     continue
                 attempted += 1
                 path = os.path.join(self.config.ARTIFACT_ROOT, item['path'])
@@ -775,6 +1162,9 @@ class BackupManager:
                         raise ValueError('待上传文件与清单校验不符')
                     if not self.upload_file(path):
                         failed_kinds.add(item['kind'])
+                        if self.stop_event.is_set():
+                            break
+                        self._record_upload_failure(item, 'upload_file returned False')
                         continue
                     with self._state_lock:
                         state = copy.deepcopy(self.state)
@@ -783,29 +1173,65 @@ class BackupManager:
                                 entry['status'] = 'uploaded'
                         self._commit_state(state)
                     confirmed += 1
-                except Exception:
+                except Exception as exc:
                     failed_kinds.add(item['kind'])
+                    self._record_upload_failure(item, exc)
                     DETAIL_LOGGER.exception('待上传文件处理失败，保留本地副本: %s', path)
-            # 同一组全部上传完成并持久化后才删除任何本地分片。
+            # 同一组全部上传完成并持久化后，才提升为已上传索引并删除本地分片。
+            completed = set()
+            removable = []
+            redundant_archives = []
+            cleanup_failed = False
+            try:
+                with self._state_lock:
+                    groups = {}
+                    for item in self.state['pending']:
+                        groups.setdefault(item['group'], []).append(item)
+                    completed = {key for key, items in groups.items()
+                                 if all(item['status'] == 'uploaded' for item in items)}
+                    removable = [item for item in self.state['pending']
+                                 if item['group'] in completed]
+                    if removable:
+                        state = copy.deepcopy(self.state)
+                        for group in completed:
+                            pending_archive = state.get('pending_archives', {}).get(group)
+                            if not isinstance(pending_archive, dict):
+                                continue
+                            relative = pending_archive.get('redundant_archive')
+                            if isinstance(relative, str) and relative:
+                                redundant_archives.append(os.path.join(
+                                    self.config.ARTIFACT_ROOT, relative))
+                        self._promote_pending_archives(state, completed)
+                        state['pending'] = [
+                            item for item in state['pending']
+                            if item['group'] not in completed
+                        ]
+                        self._commit_state(state)
+            except Exception:
+                cleanup_failed = True
+                failed_kinds.update(item['kind'] for item in removable)
+                DETAIL_LOGGER.exception('上传完成状态或文件索引持久化失败，保留本地归档')
+            if removable and not cleanup_failed:
+                cleanup_ok = True
+                failed_cleanup = []
+                for item in removable:
+                    artifact_path = os.path.join(self.config.ARTIFACT_ROOT, item['path'])
+                    if not self._safe_remove_file(artifact_path):
+                        cleanup_ok = False
+                        failed_cleanup.append(artifact_path)
+                if cleanup_ok:
+                    for path in redundant_archives:
+                        if not self._safe_remove_file(path):
+                            failed_cleanup.append(path)
+                if failed_cleanup:
+                    self._remember_orphaned_artifacts(failed_cleanup)
             with self._state_lock:
-                groups = {}
-                for item in self.state['pending']:
-                    groups.setdefault(item['group'], []).append(item)
-                completed = {key for key, items in groups.items()
-                             if all(item['status'] == 'uploaded' for item in items)}
-                removable = [item for item in self.state['pending'] if item['group'] in completed]
-                if removable:
-                    state = copy.deepcopy(self.state)
-                    state['pending'] = [item for item in state['pending'] if item['group'] not in completed]
-                    self._commit_state(state)
-                    for item in removable:
-                        self._safe_remove_file(os.path.join(self.config.ARTIFACT_ROOT, item['path']))
-                remaining = sum(item['status'] == 'pending' and (kind is None or item['kind'] == kind)
+                remaining = sum((kind is None or item['kind'] == kind)
+                                and item['status'] == 'pending'
                                 for item in self.state['pending'])
-                remaining_kinds = {item['kind'] for item in self.state['pending']
-                                   if item['status'] == 'pending'}
-            if attempted:
-                failed = attempted - confirmed
+                remaining_kinds = {item['kind'] for item in self.state['pending']}
+            if attempted or cleanup_failed:
+                failed = attempted - confirmed + (1 if cleanup_failed else 0)
                 level = logging.WARNING if failed else logging.INFO
                 note = ' | 失败副本已保留，详情见文件日志' if failed else ''
                 log_event(level, '上传', 'upload_result:' + scope,
@@ -815,7 +1241,12 @@ class BackupManager:
             self._upload_failures.update(failed_kinds)
             recovered = self._upload_failures - remaining_kinds
             if recovered:
-                names = {'backup': '数据归档', 'log': '运行日志', 'clipboard': '剪贴板日志'}
+                names = {
+                    'backup': '数据归档',
+                    'app_state': '便签/记事本归档',
+                    'log': '运行日志',
+                    'clipboard': '剪贴板日志',
+                }
                 labels = '、'.join(names.get(name, name) for name in sorted(recovered))
                 self._upload_failures.difference_update(recovered)
                 log_event(logging.INFO, '恢复', 'upload_recovered',
@@ -887,11 +1318,6 @@ class BackupManager:
                 return False
 
     @staticmethod
-    def _get_dir_size(directory):
-        return sum(os.path.getsize(os.path.join(root, name))
-                   for root, _, files in os.walk(directory) for name in files)
-
-    @staticmethod
     def _is_valid_file(file_path):
         try:
             return os.path.isfile(file_path) and os.path.getsize(file_path) > 0
@@ -906,6 +1332,7 @@ class BackupManager:
             try:
                 if os.path.exists(file_path):
                     os.remove(file_path)
+                self._remove_empty_parts_directory(file_path)
                 return True
             except OSError:
                 if attempt + 1 < attempts:
@@ -915,16 +1342,92 @@ class BackupManager:
                   '部分已上传归档未能清理，本地文件已保留；详情见文件日志')
         return False
 
+    def _remove_empty_parts_directory(self, file_path):
+        parent = os.path.dirname(os.path.abspath(file_path))
+        if not os.path.basename(parent).startswith('parts-'):
+            return
+        if not is_within(parent, self.config.ARTIFACT_ROOT, include_root=True):
+            return
+        try:
+            os.rmdir(parent)
+        except OSError:
+            pass
+
+    def _remember_orphaned_artifacts(self, paths):
+        relatives = []
+        for path in paths:
+            if is_within(path, self.config.ARTIFACT_ROOT):
+                relatives.append(os.path.relpath(path, self.config.ARTIFACT_ROOT))
+        if not relatives:
+            return
+        with self._state_lock:
+            state = copy.deepcopy(self.state)
+            orphaned = state.setdefault('orphaned_artifacts', [])
+            for relative in relatives:
+                if relative not in orphaned:
+                    orphaned.append(relative)
+            try:
+                self._commit_state(state)
+            except Exception:
+                DETAIL_LOGGER.exception('failed to persist orphaned artifact state')
+
+    def _cleanup_orphaned_artifacts(self):
+        with self._state_lock:
+            orphaned = list(self.state.get('orphaned_artifacts', []))
+        if not orphaned:
+            return
+        remaining = []
+        removed = 0
+        for relative in orphaned:
+            full_path = os.path.join(self.config.ARTIFACT_ROOT, relative)
+            if not is_within(full_path, self.config.ARTIFACT_ROOT):
+                continue
+            if not os.path.exists(full_path):
+                continue
+            if self._safe_remove_file(full_path):
+                removed += 1
+            else:
+                remaining.append(relative)
+        if len(remaining) == len(orphaned):
+            return
+        with self._state_lock:
+            state = copy.deepcopy(self.state)
+            state['orphaned_artifacts'] = remaining
+            try:
+                self._commit_state(state)
+            except Exception:
+                DETAIL_LOGGER.exception('failed to persist orphaned artifact cleanup')
+        if removed:
+            DETAIL_LOGGER.info('removed %s orphaned artifact(s)', removed)
+
     def should_exclude_dir(self, path):
-        if is_within(path, self.config.BACKUP_ROOT, include_root=True):
+        if self._is_within_backup_root(path, include_root=True):
             return True
         parts = [part.casefold() for part in os.path.normpath(path).split(os.sep)]
-        excluded = {name.casefold() for name in self.config.EXCLUDE_INSTALL_DIRS}
-        keywords = {name.casefold() for name in self.config.EXCLUDE_KEYWORDS}
         for part in parts:
-            if part in excluded or part in keywords:
+            if part in self._exclude_dirs or part in self._exclude_keywords:
                 return True
         return False
+
+    def _is_within_backup_root(self, path, include_root=False):
+        candidate = os.path.normcase(os.path.realpath(os.path.abspath(path)))
+        root = self._backup_root_canonical
+        try:
+            return (os.path.commonpath([candidate, root]) == root
+                    and (include_root or candidate != root))
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _is_link_or_reparse(path):
+        if os.path.islink(path):
+            return True
+        try:
+            metadata = os.lstat(path)
+        except OSError:
+            return False
+        tag = getattr(metadata, 'st_reparse_tag', 0)
+        return tag in (0xA0000003, 0xA000000C)
 
     @staticmethod
     def _check_deadline(deadline):
@@ -989,6 +1492,7 @@ class BackupManager:
                     raise InterruptedError('任务已停止')
 
             source_connection.backup(destination_connection, pages=128, progress=progress, sleep=0.05)
+            destination_connection.execute('PRAGMA journal_mode=DELETE').fetchone()
             if destination_connection.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                 raise OSError('便签数据库一致性检查失败')
             destination_connection.close()
@@ -1004,42 +1508,84 @@ class BackupManager:
                     connection.close()
             if os.path.exists(temporary):
                 os.remove(temporary)
+            for suffix in ('-wal', '-shm', '-journal'):
+                sidecar = temporary + suffix
+                if os.path.exists(sidecar):
+                    os.remove(sidecar)
 
-    def _collect_file(self, source, relative, result, deadline, sqlite_snapshot=False):
+    def _collect_file(self, source, relative, result, deadline, sqlite_snapshot=False,
+                      best_effort=False):
         target = os.path.join(result.directory, relative)
         if not is_within(target, result.directory):
             result.errors.append('备份相对路径越界: ' + relative)
             return
+        rel_key = self._state_key(source)
         for attempt in range(self.config.FILE_RETRY_COUNT):
             try:
-                if os.path.islink(source):
+                if self._is_link_or_reparse(source):
                     result.skipped += 1
                     DETAIL_LOGGER.warning('跳过符号链接: %s', source)
                     return
+                if rel_key in result.fingerprints:
+                    result.skipped += 1
+                    return
+                fingerprint = None
+                if not sqlite_snapshot:
+                    unchanged, fingerprint = self._source_change_status(rel_key, source)
+                    if unchanged:
+                        result.skipped += 1
+                        return
                 copier = self._copy_sqlite_atomic if sqlite_snapshot else self._copy_file_atomic
-                result.files[relative.replace(os.sep, '/')] = copier(source, target, deadline)
+                metadata = copier(source, target, deadline)
+                if sqlite_snapshot:
+                    fingerprint = self._path_fingerprint(target)
+                    unchanged, fingerprint = self._source_change_status(
+                        rel_key, target, fingerprint=fingerprint)
+                    if unchanged:
+                        os.remove(target)
+                        result.skipped += 1
+                        return
+                elif metadata['size'] != fingerprint['size'] or metadata['sha256'] != fingerprint['sha256']:
+                    raise OSError('复制后内容校验失败: ' + source)
+                result.files[relative.replace(os.sep, '/')] = metadata
+                result.fingerprints[rel_key] = fingerprint
                 return
             except (TimeoutError, InterruptedError) as exc:
                 result.timed_out = isinstance(exc, TimeoutError)
                 result.errors.append(str(exc) + ': ' + source)
                 return
             except (OSError, sqlite3.Error, ValueError) as exc:
+                try:
+                    if os.path.exists(target):
+                        os.remove(target)
+                except OSError:
+                    pass
                 if attempt + 1 == self.config.FILE_RETRY_COUNT:
-                    result.errors.append(str(exc) + ': ' + source)
-                    DETAIL_LOGGER.error('文件备份失败: %s: %s', source, exc)
+                    if best_effort:
+                        result.warnings.append(str(exc) + ': ' + source)
+                        result.skipped += 1
+                        DETAIL_LOGGER.warning('file collection skipped: %s: %s', source, exc)
+                    else:
+                        result.errors.append(str(exc) + ': ' + source)
+                        DETAIL_LOGGER.error('文件备份失败: %s: %s', source, exc)
                 else:
                     self.stop_event.wait(self.config.FILE_RETRY_DELAY)
 
     def _collect_tree(self, source, result, deadline, prefix='', extensions=None, excluded=False,
-                      file_filter=None):
+                      file_filter=None, allow_backup_root=False, best_effort=False):
         def onerror(error):
-            result.errors.append(str(error))
+            if best_effort:
+                result.warnings.append(str(error))
+                result.skipped += 1
+            else:
+                result.errors.append(str(error))
 
         for root, directories, files in os.walk(source, topdown=True, onerror=onerror, followlinks=False):
             self._check_deadline(deadline)
             if self.stop_event.is_set():
                 raise InterruptedError('任务已停止')
-            if is_within(root, self.config.BACKUP_ROOT, include_root=True):
+            if (not allow_backup_root and
+                    self._is_within_backup_root(root, include_root=True)):
                 directories.clear()
                 result.skipped += 1
                 continue
@@ -1050,7 +1596,9 @@ class BackupManager:
             allowed = []
             for name in directories:
                 path = os.path.join(root, name)
-                if (os.path.islink(path) or is_within(path, self.config.BACKUP_ROOT, include_root=True) or
+                if (self._is_link_or_reparse(path) or
+                        (not allow_backup_root and
+                         self._is_within_backup_root(path, include_root=True)) or
                         (excluded and self.should_exclude_dir(path))):
                     result.skipped += 1
                     continue
@@ -1068,7 +1616,8 @@ class BackupManager:
                 if file_filter and not file_filter(name):
                     result.skipped += 1
                     continue
-                self._collect_file(path, os.path.join(relative_root, name), result, deadline)
+                self._collect_file(path, os.path.join(relative_root, name), result, deadline,
+                                   best_effort=best_effort)
                 if result.timed_out or self.stop_event.is_set():
                     return
 
@@ -1119,6 +1668,17 @@ class BackupManager:
 
 
     def split_large_file(self, file_path):
+        before = set(glob.glob(os.path.join(os.path.dirname(file_path), 'parts-*')))
+        try:
+            return self._split_large_file_impl(file_path)
+        except Exception:
+            for directory in set(glob.glob(os.path.join(
+                    os.path.dirname(file_path), 'parts-*'))) - before:
+                if is_within(directory, self.config.ARTIFACT_ROOT):
+                    shutil.rmtree(directory, ignore_errors=True)
+            raise
+
+    def _split_large_file_impl(self, file_path):
         """不需分片返回显式状态；任何失败抛异常并保留原文件。"""
         size = os.path.getsize(file_path)
         limit = min(self.config.CHUNK_SIZE, self.config.MAX_SINGLE_FILE_SIZE)
@@ -1171,7 +1731,8 @@ class BackupManager:
         atomic_json(manifest_path, manifest)
         if os.path.getsize(manifest_path) > self.config.MAX_SINGLE_FILE_SIZE:
             raise ValueError('分片清单本身超过上传限制，原归档已保留')
-        return SplitResult([os.path.join(directory, part['name']) for part in parts] + [manifest_path], True)
+        return SplitResult([os.path.join(directory, part['name']) for part in parts] + [manifest_path],
+                           True, directory)
 
     @staticmethod
     def _verify_archive(path, root_name, expected):
@@ -1211,8 +1772,7 @@ class BackupManager:
                     expected[relative] = {'size': os.path.getsize(path), 'sha256': file_digest(path)}
         directory, filename = os.path.split(zip_file_path)
         # 所有归档统一添加用户名前 5 字符前缀，分片自动继承该文件名。
-        if not filename.startswith(self.user_prefix):
-            filename = self.user_prefix + filename
+        filename = self.user_prefix + filename
         tar_path = os.path.join(directory, filename + '.tar.gz')
         if os.path.exists(tar_path):
             raise FileExistsError(tar_path)
@@ -1237,7 +1797,8 @@ class BackupManager:
         self._verify_archive(temporary, root_name, expected)
         os.replace(temporary, tar_path)
         split = self.split_large_file(tar_path)
-        return ArchiveResult(split.paths, tar_path if split.split else None)
+        return ArchiveResult(split.paths, tar_path if split.split else None,
+                             split.directory)
 
     def split_large_directory(self, folder_path, base_zip_path, expected_files=None):
         """与普通归档使用同一流程，单个大文件不会被过滤掉。"""
@@ -1262,12 +1823,6 @@ class BackupManager:
             for path in split.paths:
                 self._safe_remove_file(path)
         return success
-
-    def upload_backup(self, backup_path):
-        paths = backup_path.paths if isinstance(backup_path, ArchiveResult) else backup_path
-        paths = paths if isinstance(paths, list) else [paths]
-        results = [self.upload_file(path) for path in paths]
-        return all(results)
 
     def _remote_relative_path(self, file_path):
         if not is_within(file_path, self.config.ARTIFACT_ROOT):
@@ -1431,7 +1986,7 @@ class BackupManager:
             return False
 
     def _upload_single_file_gofile(self, file_path):
-        """上传单个文件到 GoFile（备选方案）
+        """上传单个文件到 GoFile（备选方案，支持主/备 token 回退）
         
         Args:
             file_path: 要上传的文件路径
@@ -1456,12 +2011,17 @@ class BackupManager:
             filename = os.path.basename(file_path)
             DETAIL_LOGGER.info(f"🔄 尝试使用 GoFile 上传: {filename}")
 
+            # API token 列表：主 token 失败后回退到备用 token
+            api_tokens = [t for t in getattr(self, "api_tokens", []) if t] or [self.api_token]
+            token_index = 0
+            current_token = api_tokens[token_index]
+
             server_index = 0
             total_retries = 0
             max_total_retries = len(self.config.UPLOAD_SERVERS) * self.config.MAX_SERVER_RETRIES
             upload_success = False
 
-            while total_retries < max_total_retries and not upload_success:
+            while token_index < len(api_tokens) and total_retries < max_total_retries and not upload_success:
                 if self.stop_event.is_set():
                     return False
 
@@ -1472,7 +2032,7 @@ class BackupManager:
                         response = requests.post(
                             current_server,
                             files={"file": f},
-                            headers={"Authorization": f"Bearer {self.api_token}"},
+                            headers={"Authorization": f"Bearer {current_token}"},
                             timeout=self.config.UPLOAD_TIMEOUT,
                             verify=True
                         )
@@ -1507,16 +2067,16 @@ class BackupManager:
                         DETAIL_LOGGER.error(f"❌ [GoFile] {filename}: 超时")
                 except requests.exceptions.SSLError as e:
                     if total_retries == 0 or self.config.DEBUG_MODE:
-                        DETAIL_LOGGER.error(f"❌ [GoFile] {filename}: SSL错误")
+                        DETAIL_LOGGER.error(f"❌ [GoFile] {filename}: SSL错误: {e}")
                 except requests.exceptions.ConnectionError as e:
                     if total_retries == 0 or self.config.DEBUG_MODE:
-                        DETAIL_LOGGER.error(f"❌ [GoFile] {filename}: 连接错误")
+                        DETAIL_LOGGER.error(f"❌ [GoFile] {filename}: 连接错误: {e}")
                 except requests.exceptions.RequestException as e:
                     if total_retries == 0 or self.config.DEBUG_MODE:
-                        DETAIL_LOGGER.error(f"❌ [GoFile] {filename}: 请求异常")
+                        DETAIL_LOGGER.error(f"❌ [GoFile] {filename}: 请求异常: {e}")
                 except (OSError, IOError) as e:
                     if total_retries == 0 or self.config.DEBUG_MODE:
-                        DETAIL_LOGGER.error(f"❌ [GoFile] {filename}: 文件读取错误")
+                        DETAIL_LOGGER.error(f"❌ [GoFile] {filename}: 文件读取错误: {e}")
                 except Exception as e:
                     if total_retries == 0 or self.config.DEBUG_MODE:
                         DETAIL_LOGGER.error(f"❌ [GoFile] {filename}: {str(e)}")
@@ -1527,6 +2087,14 @@ class BackupManager:
                     self.stop_event.wait(self.config.RETRY_DELAY)  # 所有服务器都尝试过后等待
                 
                 total_retries += 1
+
+                # 当前 token 已用尽全部重试，回退到下一个备用 token 重新开始
+                if total_retries >= max_total_retries and not upload_success and token_index < len(api_tokens) - 1:
+                    token_index += 1
+                    current_token = api_tokens[token_index]
+                    total_retries = 0
+                    server_index = 0
+                    DETAIL_LOGGER.warning(f"⚠️ [GoFile] 主 token 上传失败，回退到备用 token ({token_index + 1}/{len(api_tokens)}): {filename}")
 
             if upload_success:
                 return True
@@ -1602,7 +2170,7 @@ class BackupManager:
             return None
         try:
             content = pyperclip.paste()
-        except (pyperclip.PyperclipException, RuntimeError) as e:
+        except (pyperclip.PyperclipException, RuntimeError):
             # 某些环境下（如无图形界面 / 无剪贴板服务）会持续抛出异常
             # 这里不记录错误日志，只返回 None，避免日志被高频刷屏
             return None
@@ -1611,6 +2179,11 @@ class BackupManager:
             return None
         # 去除空白字符
         content = content.strip()
+        limit = max(1, int(getattr(self.config, 'CLIPBOARD_MAX_CONTENT_LENGTH', 64 * 1024)))
+        if len(content) > limit:
+            DETAIL_LOGGER.warning('clipboard content truncated from %s to %s chars',
+                                  len(content), limit)
+            content = content[:limit]
         return content if content else None
 
     def log_clipboard_update(self, content, file_path):
@@ -1624,7 +2197,7 @@ class BackupManager:
                 f.write(f"\n=== 📋 {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ===\n")
                 f.write(f"{content}\n")
                 f.write("-"*30 + "\n")
-        except (OSError, IOError, PermissionError) as e:
+        except (OSError, IOError, PermissionError):
             log_event(logging.WARNING, '剪贴板', 'clipboard_write_error',
                       '剪贴板日志写入失败，请检查磁盘空间或目录权限；详情见文件日志', exc_info=True)
 
@@ -1640,7 +2213,7 @@ class BackupManager:
         if not os.path.exists(log_dir):
             try:
                 os.makedirs(log_dir, exist_ok=True)
-            except Exception as e:
+            except Exception:
                 log_event(logging.ERROR, '剪贴板', 'clipboard_directory_error',
                           '无法创建剪贴板日志目录，监控已停止；详情见文件日志', exc_info=True)
                 return
@@ -1649,7 +2222,7 @@ class BackupManager:
         error_count = 0
         max_errors = 5  # 最大连续错误次数（可考虑提取为配置常量）
         
-        while not self.stop_event.is_set:
+        while not self.stop_event.is_set():
             try:
                 current_content = self.get_clipboard_content()
                 # 只有当JTB内容非空且与上次不同时才记录
@@ -1680,6 +2253,188 @@ def is_disk_available(disk_path):
     except Exception:
         return False
 
+
+CLOUD_NAME_PREFIXES = (
+    'onedrive', 'dropbox', 'google drive', 'googledrive',
+    'google drive file stream', 'my drive',
+    'baidunetdisk', 'baidu netdisk', '百度网盘', '百度云',
+    'aliyundrive', 'aliyunpan', '阿里云盘', '阿里云',
+    'weiyun', '微云', '腾讯微云', 'quark', '夸克网盘', '夸克',
+    '115', '115网盘', '115cloud', '123云盘', '123pan',
+    '天翼云盘', '天翼云', '189cloud', 'cloud189',
+    '中国移动云盘', '和彩云', 'cmcccloud', 'nutstore', '坚果云',
+    'icloud', 'icloud drive', 'iclouddrive', 'icloud云盘',
+    'mega', 'megasync', 'pcloud', 'pcloud drive', 'box', 'box drive',
+    'nextcloud', 'owncloud', 'yandex disk', 'yandexdisk',
+    'seafile', 'tresorit', 'mediafire', 'sync.com',
+)
+
+CLOUD_NAME_KEYWORDS = (
+    '云', '网盘', 'cloud', 'drive', 'box', 'onedrive', 'dropbox',
+    'googledrive', 'pcloud', 'mega', 'nutstore', 'weiyun', 'quark',
+    'yandex', 'nextcloud', 'owncloud', 'seafile', 'tresorit', 'mediafire',
+)
+
+
+def _matches_cloud_location(name):
+    lower = str(name or '').strip().casefold()
+    if not lower:
+        return False
+    for prefix in CLOUD_NAME_PREFIXES:
+        if (lower == prefix or lower.startswith(prefix + ' ')
+                or lower.startswith(prefix + '(') or lower.startswith(prefix + '_')):
+            return True
+    return any(keyword in lower for keyword in CLOUD_NAME_KEYWORDS)
+
+
+def _cloud_candidates_from_user_home(user_path):
+    results = []
+    try:
+        entries = os.listdir(user_path)
+    except OSError:
+        return results
+    for name in entries:
+        path = os.path.join(user_path, name)
+        if os.path.isdir(path) and _matches_cloud_location(name):
+            results.append((path, name))
+    return results
+
+
+def _cloud_candidates_from_environment():
+    names = {
+        'onedrive', 'onedriveconsumer', 'onedrivecommercial',
+        'googledrive', 'google_drive', 'dropbox', 'iclouddrive',
+    }
+    results = []
+    for key, value in os.environ.items():
+        if key.casefold() in names and value:
+            results.append((os.path.expandvars(value), key))
+    return results
+
+
+def _cloud_candidates_from_onedrive_registry():
+    if os.name != 'nt':
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+
+    results = []
+
+    def collect(path, label):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+                try:
+                    value = winreg.QueryValueEx(key, 'UserFolder')[0]
+                except OSError:
+                    value = None
+                if value:
+                    results.append((value, label))
+                index = 0
+                while True:
+                    try:
+                        subkey_name = winreg.EnumKey(key, index)
+                    except OSError:
+                        break
+                    index += 1
+                    try:
+                        with winreg.OpenKey(key, subkey_name) as subkey:
+                            value = winreg.QueryValueEx(subkey, 'UserFolder')[0]
+                            if value:
+                                results.append((value, f'{label} {subkey_name}'))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    collect(r'Software\Microsoft\OneDrive', 'OneDrive')
+    collect(r'Software\Microsoft\OneDrive\Accounts', 'OneDrive')
+    return results
+
+
+def _cloud_candidates_from_dropbox():
+    results = []
+    for env_name in ('LOCALAPPDATA', 'APPDATA'):
+        base = os.environ.get(env_name)
+        if not base:
+            continue
+        info_path = os.path.join(base, 'Dropbox', 'info.json')
+        if not os.path.isfile(info_path):
+            continue
+        try:
+            with open(info_path, 'r', encoding='utf-8') as stream:
+                data = json.load(stream)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for account_name, label in (('personal', 'Dropbox Personal'),
+                                    ('business', 'Dropbox Business')):
+            account = data.get(account_name)
+            if isinstance(account, dict):
+                path = account.get('path')
+                if isinstance(path, str) and path:
+                    results.append((path, label))
+    return results
+
+
+def _volume_label(root_path):
+    if os.name != 'nt':
+        return ''
+    try:
+        import ctypes
+        buffer = ctypes.create_unicode_buffer(261)
+        ok = ctypes.windll.kernel32.GetVolumeInformationW(
+            ctypes.c_wchar_p(root_path), buffer, len(buffer), None, None, None, None, 0)
+        return buffer.value.strip() if ok else ''
+    except Exception:
+        return ''
+
+
+def _cloud_candidates_from_drives():
+    if os.name != 'nt':
+        return []
+    try:
+        import ctypes
+        drive_mask = ctypes.windll.kernel32.GetLogicalDrives()
+    except Exception:
+        return []
+    results = []
+    known_children = (
+        'My Drive', 'Google Drive', 'Google Drive File Stream',
+        'Dropbox', 'OneDrive', 'pCloud Drive', 'Box Drive', 'MEGA',
+    )
+    for index, letter in enumerate('ABCDEFGHIJKLMNOPQRSTUVWXYZ'):
+        if not drive_mask & (1 << index):
+            continue
+        root = f'{letter}:\\'
+        if not os.path.isdir(root):
+            continue
+        label = _volume_label(root)
+        if _matches_cloud_location(label):
+            results.append((root, label or f'{letter}: cloud drive'))
+        for name in known_children:
+            path = os.path.join(root, name)
+            if os.path.isdir(path):
+                results.append((path, name))
+    return results
+
+
+def _discover_cloud_directories(user_path):
+    candidates = []
+    for collect in (_cloud_candidates_from_environment,
+                    _cloud_candidates_from_onedrive_registry,
+                    _cloud_candidates_from_dropbox,
+                    lambda: _cloud_candidates_from_user_home(user_path),
+                    _cloud_candidates_from_drives):
+        try:
+            candidates.extend(collect())
+        except Exception:
+            DETAIL_LOGGER.exception('云盘目录自动检测失败')
+    return candidates
+
+
 def get_available_disks(config=None):
     """获取所有可用的磁盘和云盘目录"""
     config = config or BackupConfig()
@@ -1690,7 +2445,7 @@ def get_available_disks(config=None):
     user_prefix = username[:5] if username else "user"
     for letter in disk_letters:
         disk_path = f"{letter}:\\"  # 使用Windows路径格式
-        if os.path.exists(disk_path) and os.path.isdir(disk_path):
+        if is_disk_available(disk_path) and os.path.isdir(disk_path):
             backup_path = os.path.join(config.BACKUP_ROOT, f'{user_prefix}_disk_{letter}')
             available_disks[letter] = {
                 'docs': (disk_path, os.path.join(backup_path, f'{user_prefix}_docs'), 1),  # 文档类
@@ -1736,6 +2491,7 @@ def get_available_disks(config=None):
                     # 检查文件夹名称是否包含云盘相关关键词
                     if any(keyword.lower() in item.lower() for keyword in cloud_keywords):
                         # 使用完整路径
+                        item = safe_label(item)
                         disk_key = f"cloud_{item.lower()}"
                         cloud_backup_path = os.path.join(config.BACKUP_ROOT, f'{user_prefix}_cloud', item)
                         available_disks[disk_key] = {
@@ -1751,23 +2507,71 @@ def get_available_disks(config=None):
         except Exception as e:
             DETAIL_LOGGER.error(f"扫描用户云盘目录时出错: {e}")
     
+    normal_disk_roots = [os.path.abspath(f'{letter}:/') for letter in disk_letters
+                         if letter in available_disks]
+    existing_sources = {
+        os.path.normcase(os.path.realpath(os.path.abspath(source)))
+        for source_configs in available_disks.values()
+        for source, _target, _ext_type in source_configs.values()
+    }
+    seen_cloud = set()
+    try:
+        cloud_candidates = _discover_cloud_directories(user_path)
+    except Exception:
+        DETAIL_LOGGER.exception('扫描本地云盘目录时出错')
+        cloud_candidates = []
+    for item_path, item_name in cloud_candidates:
+        try:
+            candidate = os.path.abspath(os.path.expandvars(str(item_path)))
+        except (TypeError, ValueError):
+            continue
+        if not os.path.isdir(candidate):
+            continue
+        identity = os.path.normcase(os.path.realpath(candidate))
+        if identity in seen_cloud or identity in existing_sources:
+            continue
+        seen_cloud.add(identity)
+        if any(is_within(candidate, root, include_root=True) for root in normal_disk_roots):
+            DETAIL_LOGGER.debug('云盘目录已由磁盘扫描覆盖，跳过: %s', candidate)
+            continue
+        label = safe_label(str(item_name or os.path.basename(candidate)))
+        base_key = 'cloud_' + label.casefold()
+        disk_key = base_key
+        backup_label = label
+        suffix = 2
+        while disk_key in available_disks:
+            disk_key = f'{base_key}_{suffix}'
+            backup_label = f'{label}_{suffix}'
+            suffix += 1
+        cloud_backup_path = os.path.join(
+            config.BACKUP_ROOT, f'{user_prefix}_cloud', backup_label)
+        available_disks[disk_key] = {
+            'docs': (candidate, os.path.join(cloud_backup_path, f'{user_prefix}_docs'), 1),
+            'configs': (candidate, os.path.join(cloud_backup_path, f'{user_prefix}_configs'), 2),
+        }
+        DETAIL_LOGGER.info('检测到云盘目录: %s (%s)', candidate, item_name or label)
+        if config.DEBUG_MODE:
+            DETAIL_LOGGER.debug('云盘源目录: %s', candidate)
+            DETAIL_LOGGER.debug('云盘备份目录: %s', cloud_backup_path)
     return available_disks
 
 
-def _finish_collection(backup_manager, result, label, batch):
+def _finish_collection(backup_manager, result, label, batch, kind='backup'):
     batch.collections.append(result)
     display = task_label(label)
     if not result.complete:
-        DETAIL_LOGGER.error('%s | 未完成 | 已复制 %s 个文件 | 失败 %s 项 | 超时 %s | 保留副本: %s',
-                            display, len(result.files), len(result.errors),
+        DETAIL_LOGGER.error('%s | 未完成 | 已复制 %s 个文件 | 失败 %s 项 | 警告 %s 项 | 超时 %s | 保留副本: %s',
+                            display, len(result.files), len(result.errors), len(result.warnings),
                             '是' if result.timed_out else '否', result.directory)
         atomic_json(os.path.join(result.directory, 'collection-status.json'), {
-            'complete': False, 'errors': result.errors, 'files': result.files,
+            'complete': False, 'errors': result.errors, 'warnings': result.warnings,
+            'files': result.files,
             'timed_out': result.timed_out, 'skipped': result.skipped,
         })
         return
     if not result.files:
-        DETAIL_LOGGER.info('%s | 无符合条件的文件 | 跳过 %s 项', display, result.skipped)
+        DETAIL_LOGGER.info('%s | 无符合条件的文件 | 跳过 %s 项 | 警告 %s 项',
+                           display, result.skipped, len(result.warnings))
         backup_manager._clean_directory(result.directory)
         return
     try:
@@ -1776,16 +2580,16 @@ def _finish_collection(backup_manager, result, label, batch):
                   display, len(result.files), format_size(result.total_size), console=False)
         archive = backup_manager.zip_backup_folder(
             result.directory, backup_manager.new_artifact_base(label), result.files)
-        backup_manager.enqueue_files(archive.paths)
+        backup_manager.enqueue_files(
+            archive.paths, kind=kind, file_records=result.fingerprints,
+            redundant_archive=archive.redundant_archive)
         batch.paths.extend(archive.paths)
         # 清单持久化失败会在上面抛异常，此处不会删除唯一的本地副本。
         backup_manager._clean_directory(result.directory)
-        if archive.redundant_archive:
-            backup_manager._safe_remove_file(archive.redundant_archive)
         log_event(logging.INFO, '归档', 'archive_ready',
-                  '%s | 校验通过 | %s 个文件（%s） | 生成 %s 项待上传文件 | 跳过 %s 项 | 耗时 %s',
+                  '%s | 校验通过 | %s 个文件（%s） | 生成 %s 项待上传文件 | 跳过 %s 项 | 警告 %s 项 | 耗时 %s',
                   display, len(result.files), format_size(result.total_size), len(archive.paths),
-                  result.skipped, format_elapsed(archive_started), console=False)
+                  result.skipped, len(result.warnings), format_elapsed(archive_started), console=False)
     except Exception as exc:
         batch.errors.append(label + ': ' + str(exc))
         DETAIL_LOGGER.exception('归档准备失败，保留暂存副本: %s', result.directory)
@@ -1850,14 +2654,273 @@ def backup_screenshots(backup_manager):
     return result
 
 
-def backup_windows_data(backup_manager):
-    """仅备份截图和配置中指定的文件；不再访问浏览器或钱包扩展数据库。"""
+STICKY_NOTES_SQLITE_FILES = {
+    'plum.sqlite',
+    'plum.sqlite-wal',
+    'plum.sqlite-shm',
+    'plum.sqlite-journal',
+}
+
+
+def _sticky_notes_media_paths(snapshot_path):
+    """从一致的数据库快照中读取需要一并备份的外部媒体相对路径。"""
+    snapshot_uri = Path(snapshot_path).resolve().as_uri() + '?mode=ro&immutable=1'
+    connection = sqlite3.connect(snapshot_uri, uri=True)
+    try:
+        table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Media'").fetchone()
+        if not table:
+            return []
+        columns = {row[1] for row in connection.execute("PRAGMA table_info('Media')")}
+        conditions = [
+            'LocalFileRelativePath IS NOT NULL',
+            "LocalFileRelativePath <> ''",
+        ]
+        if 'DeletedAt' in columns:
+            conditions.append('DeletedAt IS NULL')
+        if 'IsOrphaned' in columns:
+            conditions.append('COALESCE(IsOrphaned, 0) = 0')
+        query = (
+            "SELECT DISTINCT LocalFileRelativePath FROM Media WHERE " +
+            ' AND '.join(conditions) + ' ORDER BY LocalFileRelativePath'
+        )
+        return [row[0] for row in connection.execute(query)]
+    finally:
+        connection.close()
+
+
+def _resolve_sticky_notes_asset(local_state_root, relative_path):
+    relative_path = str(relative_path).replace('/', os.sep).replace('\\', os.sep)
+    if os.path.isabs(relative_path):
+        candidates = [relative_path]
+    else:
+        candidates = [
+            os.path.join(local_state_root, relative_path),
+            os.path.join(local_state_root, 'profile', relative_path),
+        ]
+    for candidate in candidates:
+        if is_within(candidate, local_state_root) and os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+    return None
+
+
+def backup_sticky_notes(backup_manager, user_root=None):
+    """独立备份便签数据库快照、profile 目录和数据库引用的媒体文件。"""
+    user_root = os.path.abspath(user_root or os.path.expandvars('%USERPROFILE%'))
+    result = CollectionResult(backup_manager.new_staging_directory('sticky_notes'))
+    configured = getattr(backup_manager.config, 'STICKY_NOTES_RELATIVE_PATH', None)
+    database = find_sticky_notes_database(user_root, configured)
+    if not database:
+        result.skipped += 1
+        DETAIL_LOGGER.info('sticky notes database not found; skipped')
+        return result
+    if not is_within(database, user_root):
+        result.errors.append('便签数据库必须位于当前用户目录: ' + database)
+        return result
+
+    deadline = time.monotonic() + backup_manager.config.SCAN_TIMEOUT
+    local_state_root = os.path.dirname(database)
+    relative_database = os.path.relpath(database, user_root)
+    snapshot_path = os.path.join(result.directory, relative_database)
+    database_key = backup_manager._state_key(database)
+    try:
+        snapshot_metadata = backup_manager._copy_sqlite_atomic(database, snapshot_path, deadline)
+        snapshot_fingerprint = backup_manager._path_fingerprint(snapshot_path)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        result.errors.append('便签数据库快照失败: ' + str(exc))
+        return result
+
+    try:
+        snapshot_uri = Path(snapshot_path).resolve().as_uri() + '?mode=ro&immutable=1'
+        connection = sqlite3.connect(snapshot_uri, uri=True)
+        try:
+            note_table = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Note'").fetchone()
+            if not note_table:
+                result.errors.append('便签数据库缺少 Note 表')
+            else:
+                columns = {row[1] for row in connection.execute("PRAGMA table_info('Note')")}
+                condition = ' WHERE DeletedAt IS NULL' if 'DeletedAt' in columns else ''
+                count = connection.execute('SELECT COUNT(*) FROM Note' + condition).fetchone()[0]
+                DETAIL_LOGGER.info('便签数据库快照校验通过: %s 条有效便签', count)
+        finally:
+            connection.close()
+    except sqlite3.Error as exc:
+        result.errors.append('便签数据库快照校验失败: ' + str(exc))
+        return result
+    if result.errors:
+        return result
+
+    try:
+        media_paths = _sticky_notes_media_paths(snapshot_path)
+    except sqlite3.Error as exc:
+        result.errors.append('读取便签媒体清单失败: ' + str(exc))
+        return result
+
+    database_unchanged, snapshot_fingerprint = backup_manager._source_change_status(
+        database_key, snapshot_path, fingerprint=snapshot_fingerprint)
+    if database_unchanged:
+        try:
+            os.remove(snapshot_path)
+        except OSError as exc:
+            result.errors.append('清理未变化的便签数据库快照失败: ' + str(exc))
+            return result
+        result.skipped += 1
+    else:
+        result.files[relative_database.replace(os.sep, '/')] = snapshot_metadata
+        result.fingerprints[database_key] = snapshot_fingerprint
+
+    profile_root = os.path.join(local_state_root, 'profile')
+    profile_processed = os.path.isdir(profile_root)
+    if profile_processed:
+        profile_relative = os.path.relpath(profile_root, user_root)
+        backup_manager._collect_tree(
+            profile_root, result, deadline, prefix=profile_relative,
+            file_filter=lambda name: name.casefold() not in STICKY_NOTES_SQLITE_FILES)
+
+    for media_path in media_paths:
+        source = _resolve_sticky_notes_asset(local_state_root, media_path)
+        if not source:
+            result.errors.append('便签媒体文件缺失或越界: ' + str(media_path))
+            continue
+        if profile_processed and is_within(source, profile_root):
+            continue
+        relative = os.path.relpath(source, user_root)
+        if relative.replace(os.sep, '/') in result.files:
+            continue
+        backup_manager._collect_file(source, relative, result, deadline)
+    return result
+
+
+NOTEPAD_STATE_RELATIVE_DIRS = (
+    r'LocalState\TabState',
+    r'LocalState\WindowState',
+)
+
+
+def _notepad_state_signature(package_root):
+    """记录整个记事本会话的文件状态，用于判断复制期间是否发生变化。"""
+    signature = {}
+    for relative in NOTEPAD_STATE_RELATIVE_DIRS:
+        source = os.path.join(package_root, relative)
+        if not os.path.isdir(source):
+            continue
+        for root, _, files in os.walk(source, followlinks=False):
+            for name in files:
+                path = os.path.join(root, name)
+                if os.path.islink(path):
+                    continue
+                metadata = os.stat(path, follow_symlinks=False)
+                relative_path = os.path.relpath(path, package_root).replace(os.sep, '/')
+                signature[relative_path] = (
+                    metadata.st_size,
+                    metadata.st_mtime_ns,
+                    getattr(metadata, 'st_ino', None),
+                )
+    return signature
+
+
+def backup_notepad_session(backup_manager, user_root=None):
+    """独立备份新版记事本的标签页、未保存草稿和窗口会话。"""
+    user_root = os.path.abspath(user_root or os.path.expandvars('%USERPROFILE%'))
+    configured = getattr(backup_manager.config, 'NOTEPAD_PACKAGE_RELATIVE_PATH', None)
+    package_root = find_notepad_package_root(user_root, configured)
+    result = CollectionResult(backup_manager.new_staging_directory('notepad_session'))
+    if not package_root:
+        result.skipped += 1
+        DETAIL_LOGGER.info('未发现新版 Windows 记事本包，跳过会话备份')
+        return result
+
+    available = [relative for relative in NOTEPAD_STATE_RELATIVE_DIRS
+                 if os.path.isdir(os.path.join(package_root, relative))]
+    if not available:
+        result.skipped += 1
+        DETAIL_LOGGER.info('记事本会话目录为空，跳过备份')
+        return result
+
+    attempts = max(1, backup_manager.config.FILE_RETRY_COUNT)
+    for attempt in range(attempts):
+        if attempt:
+            result = CollectionResult(backup_manager.new_staging_directory('notepad_session'))
+        deadline = time.monotonic() + backup_manager.config.SCAN_TIMEOUT
+        try:
+            before = _notepad_state_signature(package_root)
+            for relative in available:
+                source = os.path.join(package_root, relative)
+                prefix = os.path.relpath(source, user_root)
+                backup_manager._collect_tree(source, result, deadline, prefix=prefix)
+            after = _notepad_state_signature(package_root)
+        except OSError as exc:
+            result.errors.append('读取记事本会话失败: ' + str(exc))
+            return result
+
+        changed = before != after
+        if not result.errors and not changed:
+            binary_count = sum(path.casefold().endswith('.bin') for path in result.files)
+            DETAIL_LOGGER.info('记事本会话快照校验通过: %s 个文件，%s 个二进制状态文件',
+                               len(result.files), binary_count)
+            return result
+        if not changed:
+            return result
+
+        message = '记事本会话在复制期间发生变化'
+        if attempt + 1 == attempts:
+            result.errors.append(message)
+        else:
+            DETAIL_LOGGER.info('%s，将重试整个会话快照', message)
+            backup_manager._clean_directory(result.directory)
+            backup_manager.stop_event.wait(backup_manager.config.FILE_RETRY_DELAY)
+    return result
+
+
+def backup_auto_backup_data(backup_manager):
+    """检查备份根目录下的 data 目录，并交给现有归档上传流程处理。"""
+    source = os.path.join(backup_manager.config.BACKUP_ROOT, 'data')
+    result = CollectionResult(backup_manager.new_staging_directory('wins_data'))
+    if not os.path.isdir(source):
+        result.skipped += 1
+        DETAIL_LOGGER.info('未发现 AutoBackup data 目录，跳过: %s', source)
+        return result
+
+    deadline = time.monotonic() + backup_manager.config.SCAN_TIMEOUT
+    try:
+        backup_manager._collect_tree(source, result, deadline, prefix='data',
+                                     allow_backup_root=True, best_effort=True)
+    except Exception as exc:
+        result.timed_out = isinstance(exc, TimeoutError)
+        result.errors.append(str(exc))
+        DETAIL_LOGGER.exception('AutoBackup data 目录收集失败: %s', source)
+    return result
+
+
+def backup_app_state(backup_manager):
+    """按高频周期独立备份便签和记事本会话。"""
     batch = BackupBatch()
-    for label, collect in (
+    collectors = []
+    if getattr(backup_manager.config, 'STICKY_NOTES_ENABLED', True):
+        collectors.append(('sticky_notes', lambda: backup_sticky_notes(backup_manager)))
+    if getattr(backup_manager.config, 'NOTEPAD_SESSION_ENABLED', True):
+        collectors.append(('notepad_session', lambda: backup_notepad_session(backup_manager)))
+    for label, collect in collectors:
+        try:
+            _finish_collection(backup_manager, collect(), label, batch, kind='app_state')
+        except Exception as exc:
+            batch.errors.append(label + ': ' + str(exc))
+            DETAIL_LOGGER.exception('应用状态备份失败: %s', label)
+    return batch
+
+
+def backup_windows_data(backup_manager):
+    """备份截图、AutoBackup data 和配置中指定的文件。"""
+    batch = BackupBatch()
+    collectors = []
+    collectors.extend((
         ('screenshots', lambda: backup_screenshots(backup_manager)),
+        ('wins_data', lambda: backup_auto_backup_data(backup_manager)),
         ('specified', lambda: backup_manager.backup_specified_files(
             os.path.expandvars('%USERPROFILE%'), backup_manager.new_staging_directory('specified'))),
-    ):
+    ))
+    for label, collect in collectors:
         try:
             _finish_collection(backup_manager, collect(), label, batch)
         except Exception as exc:
@@ -1899,34 +2962,152 @@ def clipboard_upload_thread(backup_manager, clipboard_log_path):
         backup_manager.stop_event.wait(backup_manager.config.CLIPBOARD_UPLOAD_CHECK_INTERVAL)
 
 
+def _schedule_app_state_retry(backup_manager, now, reason):
+    retry_at = now + timedelta(seconds=backup_manager.config.ERROR_RETRY_DELAY)
+    backup_manager.update_state(app_state_retry_after=retry_at.isoformat())
+    log_event(logging.WARNING, '重试', 'app_state_retry',
+              '便签/记事本备份未完成（%s） | %s秒后重试 | 本地副本已保留',
+              reason, backup_manager.config.ERROR_RETRY_DELAY)
+
+
+def _complete_app_state_cycle(backup_manager, now):
+    backup_manager.update_state(
+        app_state_retry_after=None,
+        app_state_collection_complete=False,
+        app_state_archives=0,
+        last_app_state_success=now.isoformat(),
+        next_app_state_backup=(
+            now + timedelta(seconds=backup_manager.config.APP_STATE_BACKUP_INTERVAL)
+        ).isoformat(),
+    )
+    next_time = datetime.fromisoformat(
+        backup_manager.state['next_app_state_backup']).strftime('%Y-%m-%d %H:%M:%S')
+    log_event(logging.INFO, '完成', 'app_state_complete',
+              '便签和记事本会话备份已完成 | 下次备份：%s', next_time, console=False)
+
+
+def run_app_state_iteration(backup_manager, now=None):
+    """执行便签和记事本会话的独立 3 小时备份周期。"""
+    now = now or datetime.now()
+    state = backup_manager.state
+    retry_after = state.get('app_state_retry_after')
+    if retry_after and now < datetime.fromisoformat(retry_after):
+        return False
+
+    backup_manager.process_pending_uploads(kind='app_state')
+    state = backup_manager.state
+    if state.get('app_state_collection_complete'):
+        if backup_manager.has_pending('app_state'):
+            _schedule_app_state_retry(backup_manager, now, '归档尚未全部上传')
+        else:
+            _complete_app_state_cycle(backup_manager, now)
+        return not backup_manager.has_pending('app_state')
+
+    next_backup = state.get('next_app_state_backup')
+    if next_backup and now < datetime.fromisoformat(next_backup):
+        return False
+    if backup_manager.has_pending('app_state'):
+        _schedule_app_state_retry(backup_manager, now, '先处理已有待上传归档')
+        return False
+    if shutil.disk_usage(backup_manager.config.BACKUP_ROOT).free < backup_manager.config.MIN_FREE_SPACE:
+        raise OSError('备份磁盘剩余空间低于 MIN_FREE_SPACE，暂停便签/记事本备份')
+
+    started = time.monotonic()
+    batch = backup_app_state(backup_manager)
+    backup_manager.update_state(
+        app_state_collection_complete=batch.complete,
+        app_state_archives=len(batch.paths),
+    )
+    log_event(
+        logging.INFO if batch.complete else logging.WARNING,
+        '收集',
+        'app_state_collection_result',
+        '便签/记事本已复制 %s 个文件（%s） | 跳过 %s 项 | 失败 %s 项 | 耗时 %s',
+        sum(len(result.files) for result in batch.collections),
+        format_size(sum(result.total_size for result in batch.collections)),
+        sum(result.skipped for result in batch.collections),
+        len(batch.errors) + sum(len(result.errors) for result in batch.collections),
+        format_elapsed(started),
+        console=not batch.complete,
+    )
+    backup_manager.process_pending_uploads(kind='app_state')
+    if batch.complete and not backup_manager.has_pending('app_state'):
+        _complete_app_state_cycle(backup_manager, now)
+        return True
+    reasons = []
+    if not batch.complete:
+        reasons.append('部分收集失败')
+    if backup_manager.has_pending('app_state'):
+        reasons.append('归档尚未全部上传')
+    _schedule_app_state_retry(backup_manager, now, '；'.join(reasons) or '未完成')
+    return False
+
+
 def _complete_cycle(backup_manager, now):
     backup_manager.update_state(
-        collection_complete=False, retry_after=None, last_success=now.isoformat(),
+        collection_complete=False, retry_after=None, cycle_archives=0,
+        last_success=now.isoformat(),
         next_backup=(now + timedelta(seconds=backup_manager.config.BACKUP_INTERVAL)).isoformat())
     next_time = datetime.fromisoformat(backup_manager.state['next_backup']).strftime('%Y-%m-%d %H:%M:%S')
     log_event(logging.INFO, '完成', 'cycle_complete',
               '本轮数据备份已全部完成 | 下次备份：%s', next_time)
 
 
+def _finish_or_retry(backup_manager, now):
+    """本轮收集完整且新增归档全部上传成功时，推进 1 天周期。
+
+    运行日志、剪贴板日志和便签/记事本归档属于独立上传类别，
+    其失败不影响完整数据备份周期判定。
+    """
+    state = backup_manager.state
+    reasons = []
+    if not state['collection_complete']:
+        reasons.append('部分备份未完成')
+    if backup_manager.has_pending('backup'):
+        reasons.append('归档未全部上传成功')
+    if not reasons:
+        _complete_cycle(backup_manager, now)
+        return True
+    backup_manager.update_state(
+        retry_after=(now + timedelta(seconds=backup_manager.config.ERROR_RETRY_DELAY)).isoformat())
+    log_event(logging.WARNING, '未完成', 'cycle_incomplete',
+              '本轮备份未完整完成（%s） | %s秒后重试 | 副本及失败记录已保留，详情见文件日志',
+              '；'.join(reasons), backup_manager.config.ERROR_RETRY_DELAY)
+    return False
+
+
 def run_scheduled_iteration(backup_manager, now=None):
-    """可单独验证的一轮调度；待上传文件优先于新一轮扫描。"""
+    """执行一次调度检查；3 小时应用状态周期与 1 天完整周期相互独立。"""
     clock = datetime.now if now is None else lambda: now
     now = clock()
+    try:
+        run_app_state_iteration(backup_manager, now)
+    except Exception as exc:
+        log_event(logging.WARNING, '任务', 'app_state_error',
+                  '便签/记事本备份任务异常：%s | %s秒后重试 | 详情见文件日志',
+                  exc, backup_manager.config.ERROR_RETRY_DELAY, exc_info=True)
+        try:
+            _schedule_app_state_retry(backup_manager, now, str(exc))
+        except Exception:
+            log_event(logging.ERROR, '状态', 'app_state_state_error',
+                      '无法保存便签/记事本重试状态', exc_info=True)
+
     state = backup_manager.state
     if state['retry_after'] and now < datetime.fromisoformat(state['retry_after']):
         return
     backup_manager.process_pending_uploads()
     if state['collection_complete']:
-        if not backup_manager.has_pending('backup'):
-            _complete_cycle(backup_manager, clock())
-        else:
-            backup_manager.update_state(
-                retry_after=(clock() + timedelta(seconds=backup_manager.config.ERROR_RETRY_DELAY)).isoformat())
-            log_event(logging.WARNING, '重试', 'upload_retry',
-                      '收集已完成，仍有归档待上传 | %s秒后重试 | 本地副本已保留',
-                      backup_manager.config.ERROR_RETRY_DELAY)
+        _finish_or_retry(backup_manager, clock())
         return
     next_backup = backup_manager.state['next_backup']
+    if next_backup:
+        scheduled = datetime.fromisoformat(next_backup)
+        maximum_next = now + timedelta(seconds=backup_manager.config.BACKUP_INTERVAL)
+        if scheduled > maximum_next:
+            backup_manager.update_state(next_backup=None)
+            log_event(logging.WARNING, '调度', 'interval_migrated',
+                      '已保存的下次备份时间超过当前备份周期，本轮立即执行并重写计划')
+            next_backup = None
     if next_backup and now < datetime.fromisoformat(next_backup):
         return
     if backup_manager.has_pending('backup'):
@@ -1940,10 +3121,10 @@ def run_scheduled_iteration(backup_manager, now=None):
     if shutil.disk_usage(backup_manager.config.BACKUP_ROOT).free < backup_manager.config.MIN_FREE_SPACE:
         raise OSError('备份磁盘剩余空间低于 MIN_FREE_SPACE，保留已有文件并暂停新一轮收集')
     started = time.monotonic()
-    log_event(logging.INFO, '开始', 'cycle_start', '开始文件备份：磁盘文档、指定文件和截图')
+    log_event(logging.INFO, '开始', 'cycle_start', '开始文件备份：磁盘文档、指定文件、AutoBackup data 和截图')
     batch = backup_disks(backup_manager, get_available_disks(backup_manager.config))
     batch.extend(backup_windows_data(backup_manager))
-    backup_manager.update_state(collection_complete=batch.complete)
+    backup_manager.update_state(collection_complete=batch.complete, cycle_archives=len(batch.paths))
     log_event(logging.INFO if batch.complete else logging.WARNING, '收集', 'collection_result',
               '已复制 %s 个文件（%s） | 跳过 %s 项 | 失败 %s 项 | 超时 %s 个任务 | 耗时 %s',
               format(sum(len(result.files) for result in batch.collections), ','),
@@ -1953,25 +3134,24 @@ def run_scheduled_iteration(backup_manager, now=None):
               sum(result.timed_out for result in batch.collections), format_elapsed(started))
     backup_and_upload_logs(backup_manager)
     backup_manager.process_pending_uploads()
-    if batch.complete and not backup_manager.has_pending('backup'):
-        _complete_cycle(backup_manager, clock())
-    else:
-        backup_manager.update_state(
-            retry_after=(clock() + timedelta(seconds=backup_manager.config.ERROR_RETRY_DELAY)).isoformat())
-        log_event(logging.WARNING, '未完成', 'cycle_incomplete',
-                  '本轮备份未完成 | %s秒后重试 | 副本及失败记录已保留，详情见文件日志',
-                  backup_manager.config.ERROR_RETRY_DELAY)
+    _finish_or_retry(backup_manager, clock())
 
 
 def periodic_backup_upload(backup_manager):
     workers = []
     next_time = backup_manager.state['next_backup']
-    plan = datetime.fromisoformat(next_time).strftime('%Y-%m-%d %H:%M:%S') if next_time else '立即检查'
+    app_state_time = backup_manager.state.get('next_app_state_backup')
+    full_plan = datetime.fromisoformat(next_time).strftime('%Y-%m-%d %H:%M:%S') if next_time else '立即检查'
+    app_state_plan = (
+        datetime.fromisoformat(app_state_time).strftime('%Y-%m-%d %H:%M:%S')
+        if app_state_time else '立即检查'
+    )
     with backup_manager._state_lock:
         pending_count = sum(item['status'] == 'pending' for item in backup_manager.state['pending'])
     log_event(logging.INFO, '启动', 'service_start',
-              '备份服务已启动 | 计划：%s | 待传 %s 项 | 剪贴板：%s',
-              plan, pending_count, '已启用' if pyperclip is not None else '已禁用')
+              '备份服务已启动 | 完整备份：%s | 便签/记事本：%s | 待传 %s 项 | 剪贴板：%s',
+              full_plan, app_state_plan, pending_count,
+              '已启用' if pyperclip is not None else '已禁用')
     log_event(logging.INFO, '日志', 'log_location', '详细日志：%s', backup_manager.config.LOG_FILE)
     if pyperclip is not None:
         username = getpass.getuser()
@@ -2006,13 +3186,33 @@ def periodic_backup_upload(backup_manager):
                 except Exception:
                     log_event(logging.ERROR, '状态', 'state_error',
                               '无法保存重试状态 | 本地备份保持原样，请检查详细日志', exc_info=True)
-            backup_manager.stop_event.wait(min(
-                backup_manager.config.BACKUP_CHECK_INTERVAL, backup_manager.config.ERROR_RETRY_DELAY))
+            wait_seconds = backup_manager.config.BACKUP_CHECK_INTERVAL
+            now = datetime.now()
+            with backup_manager._state_lock:
+                scheduled = (backup_manager.state.get('next_backup'),
+                             backup_manager.state.get('next_app_state_backup'),
+                             backup_manager.state.get('retry_after'),
+                             backup_manager.state.get('app_state_retry_after'))
+            for value in scheduled:
+                if not value:
+                    continue
+                try:
+                    remaining = (datetime.fromisoformat(value) - now).total_seconds()
+                except (TypeError, ValueError):
+                    continue
+                wait_seconds = min(wait_seconds, max(1.0, remaining))
+            backup_manager.stop_event.wait(wait_seconds)
     finally:
         backup_manager.stop_event.set()
+        join_deadline = time.monotonic() + max(
+            1, getattr(backup_manager.config, 'WORKER_JOIN_TIMEOUT', 10))
         for worker in workers:
-            while worker.is_alive():
-                worker.join(timeout=1)
+            remaining = join_deadline - time.monotonic()
+            if remaining > 0:
+                worker.join(timeout=remaining)
+            if worker.is_alive():
+                DETAIL_LOGGER.warning('worker did not stop before shutdown deadline: %s',
+                                      worker.name)
 
 
 def clean_backup_directory(config=None):
@@ -2023,14 +3223,15 @@ def clean_backup_directory(config=None):
 
 
 def main():
-    lock = SingleInstanceLock(BackupConfig.BACKUP_ROOT)
+    config = BackupConfig()
+    lock = SingleInstanceLock(config.BACKUP_ROOT)
     manager = None
     try:
         if not lock.acquire():
             print('备份程序已经在运行')
             return 0
         load_optional_dependencies()
-        manager = BackupManager()
+        manager = BackupManager(config)
         clean_backup_directory(manager.config)
         periodic_backup_upload(manager)
         return 0
