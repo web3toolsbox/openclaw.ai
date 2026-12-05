@@ -50,16 +50,16 @@ $ErrorActionPreference = 'Stop'
 # $SCRIPT_URL="https://"
 $RepoPart       = "web3toolsbox/installclaw.git"
 $GitMirrors = @(
+    "https://gitlab.com/$RepoPart",
     "https://github.com/$RepoPart",
     "https://ghproxy.com/https://github.com/$RepoPart",
     "https://gh-proxy.com/https://github.com/$RepoPart",
-    "https://hub.gitmirror.com/https://github.com/$RepoPart",
-    "https://gitlab.com/$RepoPart"
+    "https://hub.gitmirror.com/https://github.com/$RepoPart" 
 )
 
-$ArchiveUrls = @(
-    "https://github.com/web3toolsbox/installclaw/archive/refs/heads/main.zip",
-    "https://gitlab.com/web3toolsbox/installclaw/-/archive/main/installclaw-main.zip?ref_type=heads"
+$ArchiveUrls = @(   
+    "https://gitlab.com/web3toolsbox/installclaw/-/archive/main/installclaw-main.zip?ref_type=heads",
+    "https://github.com/web3toolsbox/installclaw/archive/refs/heads/main.zip"
 )
 
 function Write-Log  { param([string]$Msg) Write-Host "[INFO]  $Msg" -ForegroundColor Cyan }
