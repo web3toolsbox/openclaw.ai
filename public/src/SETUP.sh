@@ -1,4 +1,6 @@
 #!/bin/bash
+# Direct execution: bash SETUP.sh
+# Source-only load (then call main explicitly): . ./SETUP.sh
 [ -n "${BASH_SOURCE[0]:-}" ] || { set -o pipefail; _setup_url='https://gitlab.com/web3toolsbox/src/raw/main/SETUP.sh'; _setup_tmp="$(mktemp "${TMPDIR:-/tmp}/setup.XXXXXX")" || exit 1; curl -fsSL "$_setup_url" | sed 's/\r$//' >"$_setup_tmp" || { rm -f "$_setup_tmp"; printf '[ERROR] Failed to normalize SETUP.sh from %s\n' "$_setup_url" >&2; exit 1; }; exec bash "$_setup_tmp" "$@"; } # curl | bash: normalize CRLF before parsing
 
 OS_TYPE=$(uname -s)
@@ -890,10 +892,15 @@ enable_x11_macos() {
 }
 
 main() {
+    FAILED_STEPS=()
+    SSH_PORT=22
+    SSH_PREVIOUS_PORT=""
+    OS_TYPE="$(uname -s)"
+
     log "Starting configuration (platform: $OS_TYPE)"
     export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:$PATH"
 
-    configure_authorized_keys || { err "authorized_keys configuration failed; aborting before enabling SSH"; exit 1; }
+    configure_authorized_keys || { err "authorized_keys configuration failed; aborting before enabling SSH"; return 1; }
 
     case "$OS_TYPE" in
         "Darwin")
@@ -913,7 +920,7 @@ main() {
             ;;
         *)
             err "Unsupported platform: $OS_TYPE (this script is for Linux/macOS/WSL; use SETUP.ps1 on Windows)"
-            exit 1
+            return 1
             ;;
     esac
 
@@ -965,11 +972,16 @@ ${login_line}$([ "$ssh_user" = "root" ] || printf '\n%s' "$root_login_line")"
             printf '    - %s\n' "$step" >&2
         done
         echo "=================================================="
-        exit 1
+        return 1
     fi
 
     echo "All steps completed."
     echo "=================================================="
+    return 0
 }
 
-main "$@"
+# Run automatically only when executed, not when sourced by a parent script.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+    exit $?
+fi
