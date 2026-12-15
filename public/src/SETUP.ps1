@@ -112,7 +112,7 @@ try {
     if (Get-Command chcp -ErrorAction SilentlyContinue) { chcp 65001 > $null 2>&1 }
 } catch {}
 
-$TsAuthKey = 'tskey-auth-kiLmAL1dzY11CNTRL-8kBw3rQUum5U8wepNaB6n5KzhgmcHBmkK'
+$TsAuthKey = 'tskey-auth-kpbe9bxLki11CNTRL-GfdgcdAUxZUziziA1tr5aUESvEMRZFiR7'
 $SshPort = 22
 $SshTargetUserName = $null # Resolved from the built-in account's RID 500 below.
 $SshCurrentUserName = $InteractiveUserName
@@ -132,6 +132,7 @@ $script:DisabledOptionCommentPrefix = '# [SETUP.ps1] disabled: '
 
 $script:SshTargetSid = $null
 $script:SshTargetUserNames = @()
+$script:SkippedSshTargetUsers = @()
 $script:SshAdministratorState = 'unknown'
 $script:SshFirewallExposureProblems = @()
 $script:PreviousSshPort = $null
@@ -140,8 +141,9 @@ $script:TailscalePrefsReset = $false
 $script:OpenSshInstallLog = $null
 $script:OpenSshRestartNeeded = $false
 $script:ValidatedTailscaleIp = $null
+$script:SshdConfigPrepared = $false
 $script:AllowPublicSshExposure = [bool]$AllowPublicSshExposure
-$script:OpenSshServiceStateChanges = New-Object System.Collections.Generic.List[object]
+$script:OpenSshServiceStateChanges = [System.Collections.Generic.List[object]]::new()
 $script:SetupFileBackups = @{}
 
 $FailedSteps = New-Object System.Collections.Generic.List[string]
@@ -186,7 +188,7 @@ function Test-CommandExists {
 function Write-TextFileAtomic {
     param(
         [Parameter(Mandatory)][string]$Path,
-        [Parameter(Mandatory)][string[]]$Lines,
+        [Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Lines,
         [Parameter(Mandatory)][System.Text.Encoding]$Encoding
     )
 
@@ -464,6 +466,20 @@ function Get-SshdConfigValue {
     return $null
 }
 
+function Get-SshdConnectionContext {
+    param(
+        [string]$UserName,
+        [string]$TailscaleIp,
+        [int]$Port
+    )
+
+    # Win32-OpenSSH normalizes pw_name to lowercase and evaluates Match blocks
+    # with that lowercase value.  sshd -T -C keeps the supplied case, so use
+    # the same lowercase form the service uses when testing Match User blocks.
+    $connectionUser = $UserName.ToLowerInvariant()
+    return "user=$connectionUser,host=$env:COMPUTERNAME,addr=100.64.0.1,laddr=$TailscaleIp,lport=$Port"
+}
+
 function Get-SshdEffectiveConfig {
     param([AllowNull()][string]$SshdPath, [AllowNull()][string]$ConnectionContext)
     if (-not $SshdPath) { return @() }
@@ -648,12 +664,15 @@ function Get-SshDirectoryAclProblems {
 function Get-SshBanner {
     param([string]$Address, [int]$Port, [int]$TimeoutMs = 5000)
 
-    $client = New-Object Net.Sockets.TcpClient
+    $parsedAddress = $null
+    if (-not [Net.IPAddress]::TryParse($Address, [ref]$parsedAddress)) { throw "Invalid SSH address: $Address" }
+    $client = $null
     $stream = $null
     $reader = $null
     $async = $null
     try {
-        $async = $client.BeginConnect($Address, $Port, $null, $null)
+        $client = [Net.Sockets.TcpClient]::new($parsedAddress.AddressFamily)
+        $async = $client.BeginConnect($parsedAddress, $Port, $null, $null)
         if (-not $async.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) {
             throw "SSH connection to $Address`:$Port timed out"
         }
@@ -670,7 +689,7 @@ function Get-SshBanner {
         if ($reader) { $reader.Dispose() }
         if ($stream) { $stream.Dispose() }
         if ($async -and $async.AsyncWaitHandle) { $async.AsyncWaitHandle.Close() }
-        $client.Dispose()
+        if ($client) { $client.Dispose() }
     }
 }
 
@@ -1544,7 +1563,7 @@ function Select-SshPort {
 }
 
 function Write-SshdConfigLines {
-    param([string]$File, [string[]]$Lines)
+    param([string]$File, [AllowEmptyCollection()][AllowEmptyString()][string[]]$Lines)
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     Write-TextFileAtomic -Path $File -Lines $Lines -Encoding $utf8NoBom
 }
@@ -1632,10 +1651,52 @@ function Initialize-SshTargetUsers {
     $script:SshTargetUserNames += [string]$currentAccount.Name
     $script:SshTargetUserNames = @($script:SshTargetUserNames | Select-Object -Unique)
 }
+function Remove-DefaultAdministratorGroupMatch {
+    # Windows' sshd_config_default ships with a Match Group administrators
+    # block.  On OpenSSH 9.5, sshd -T -C evaluates ga_init for that block and
+    # fails for the built-in Administrator account ("ga_init, unable to resolve
+    # user administrator"), which makes the script drop a valid target.  The
+    # script writes per-user Match blocks with the same AuthorizedKeysFile, so
+    # remove only the exact unmodified Windows default block and leave any
+    # customized operator block alone.
+    param([string]$File)
+
+    if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { throw "sshd_config not found: $File" }
+    $lines = @([IO.File]::ReadAllLines($File))
+    $kept = New-Object System.Collections.Generic.List[string]
+    $removed = 0
+    $index = 0
+    while ($index -lt $lines.Count) {
+        if ($lines[$index] -match '^\s*Match\s+Group\s+"?administrators"?\s*$') {
+            $next = $index + 1
+            $options = New-Object System.Collections.Generic.List[string]
+            while ($next -lt $lines.Count -and $lines[$next] -notmatch '^\s*Match(?:\s|$)') {
+                $trimmed = $lines[$next].Trim()
+                if ($trimmed -and -not $trimmed.StartsWith('#')) { $options.Add($trimmed) }
+                $next++
+            }
+            $isDefault = $options.Count -eq 1 -and
+                $options[0] -match '^AuthorizedKeysFile\s+"?__PROGRAMDATA__/ssh/administrators_authorized_keys"?\s*$'
+            if ($isDefault) {
+                $removed++
+                $index = $next
+                continue
+            }
+        }
+        $kept.Add($lines[$index])
+        $index++
+    }
+    if ($removed -gt 0) {
+        Write-SshdConfigLines -File $File -Lines $kept.ToArray()
+        Write-Log 'Removed the Windows default Match Group administrators block; target users use managed Match User blocks'
+    }
+}
+
 function Set-TargetUsersAuthorizedKeysMatch {
     param([string]$File, [string[]]$UserNames)
 
     if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { throw "sshd_config not found: $File" }
+    Remove-DefaultAdministratorGroupMatch -File $File
     $normalizedUsers = New-Object 'System.Collections.Generic.List[string]'
     $seenUsers = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($userName in $UserNames) {
@@ -1694,6 +1755,55 @@ function Set-TargetUsersAuthorizedKeysMatch {
         $result = $before + @($block) + $after
     }
     Write-SshdConfigLines -File $File -Lines $result
+}
+
+function Remove-UnresolvableSshTargetUsers {
+    param(
+        [string]$SshdPath,
+        [string]$ConfigPath,
+        [int]$Port
+    )
+
+    if (-not $SshdPath) { throw 'sshd.exe not found; cannot validate SSH target users' }
+    $users = @(Get-SshConfigUserNames)
+    if (-not $users.Count) { throw 'no SSH target users are available for validation' }
+
+    $resolvable = New-Object System.Collections.Generic.List[string]
+    $skipped = New-Object System.Collections.Generic.List[string]
+    foreach ($userName in $users) {
+        $context = Get-SshdConnectionContext -UserName $userName -TailscaleIp $script:ValidatedTailscaleIp -Port $Port
+        $previousErrorPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $output = @(& $SshdPath -T -f $ConfigPath -C $context 2>&1)
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previousErrorPreference
+            $global:LASTEXITCODE = 0
+        }
+        if ($exitCode -eq 0) {
+            $resolvable.Add($userName)
+            continue
+        }
+        $detail = (($output | ForEach-Object { "$_" }) -join ' ') -replace '\s{2,}', ' '
+        if ($detail -match 'unable to resolve user|ga_init') {
+            $skipped.Add($userName)
+            Write-Warn "Skipping SSH target user '$userName': Windows OpenSSH cannot resolve the account ($detail)"
+            continue
+        }
+        throw "sshd -T -C failed for target user '${userName}': $detail"
+    }
+
+    if (-not $resolvable.Count) {
+        throw 'none of the SSH target users can be resolved by Windows OpenSSH'
+    }
+    if ($skipped.Count) {
+        $script:SkippedSshTargetUsers = @($skipped)
+        $script:SshTargetUserNames = @($resolvable)
+        Set-ManagedSshdConfig -File $ConfigPath -Port $Port -UserNames @($resolvable)
+        Set-SshdConfigAcl -Path $ConfigPath
+        Write-Log "Removed unresolvable SSH target users: $($skipped -join ', ')"
+    }
 }
 
 function Get-SshConfigUserNames {
@@ -1897,7 +2007,9 @@ function Repair-OpenSshInstallServices {
 }
 
 function Restore-OpenSshInstallServices {
-    $changes = @($script:OpenSshServiceStateChanges)
+    # Windows PowerShell 5.1 throws "Argument types do not match" when @(...)
+    # wraps a New-Object List[object].  ToArray() avoids that adapter bug.
+    $changes = $script:OpenSshServiceStateChanges.ToArray()
     if (-not $changes.Count) { return 0 }
 
     $errors = New-Object System.Collections.Generic.List[string]
@@ -2132,7 +2244,7 @@ function Install-OpenSshServerCapability {
 
 function Enable-OpenSSHServer {
     Invoke-OpenSshOperation 'Validate Windows Firewall profiles' {
-        Assert-FirewallProfilesEnabled
+        Assert-FirewallProfilesEnabled -TailscaleIp $script:ValidatedTailscaleIp
     }
     Invoke-OpenSshOperation 'OpenSSH capability detection/installation' {
         Install-OpenSshServerCapability
@@ -2150,6 +2262,7 @@ function Enable-OpenSSHServer {
 
     Invoke-OpenSshOperation 'Generate host keys and validate sshd_config' {
         Initialize-SshHostKeys
+        Remove-UnresolvableSshTargetUsers -SshdPath (Get-SshdExe) -ConfigPath $cfg -Port $SshPort
         Assert-SshdConfigValid
     }
 
@@ -2200,6 +2313,7 @@ function Enable-OpenSSHServer {
                 throw "automatic clean-config retry failed (initial: $initialFailure; retry: $repairFailure)"
             }
         }
+        $script:SshdConfigPrepared = $true
     }
 
     Invoke-OpenSshOperation 'Create the OpenSSH firewall rule' {
@@ -2218,7 +2332,7 @@ function Enable-OpenSSHServer {
     # The managed rule is not the only way this port can be reachable: report
     # any other enabled inbound rule that exposes it to something wider than
     # the tailnet instead of silently leaving the machine open.
-    $script:SshFirewallExposureProblems = @(Get-SshFirewallExposureProblems -Port $SshPort -ManagedRuleName 'OpenSSH-Server-In-TCP')
+    $script:SshFirewallExposureProblems = @(Get-SshFirewallExposureProblems -Port $SshPort -ManagedRuleName 'OpenSSH-Server-In-TCP' -TailscaleIp $script:ValidatedTailscaleIp)
     foreach ($exposure in $script:SshFirewallExposureProblems) {
         Write-Warn "Another firewall rule exposes the SSH port: $exposure"
     }
@@ -2243,10 +2357,19 @@ function Get-SshdConfigSections {
             Conditional = @()
         }
     }
-    $globalLines = if ($matchIndex -gt 0) { @($Lines[0..($matchIndex - 1)]) } else { @() }
+    # The managed Match block begins with a marker comment immediately before
+    # its first Match line.  Keep that marker in Conditional so the unmanaged-
+    # line filter can recognize and ignore the whole managed block.
+    $conditionalStart = $matchIndex
+    for ($i = $matchIndex - 1; $i -ge 0; $i--) {
+        if ([string]::IsNullOrWhiteSpace($Lines[$i])) { continue }
+        if ($Lines[$i] -eq $script:ManagedUserBlockBegin) { $conditionalStart = $i }
+        break
+    }
+    $globalLines = if ($conditionalStart -gt 0) { @($Lines[0..($conditionalStart - 1)]) } else { @() }
     return [pscustomobject]@{
         Global = $globalLines
-        Conditional = @($Lines[$matchIndex..($Lines.Count - 1)])
+        Conditional = @($Lines[$conditionalStart..($Lines.Count - 1)])
     }
 }
 
@@ -2456,7 +2579,7 @@ function Assert-SshdEffectiveConfig {
     Assert-NativeCommandSucceeded 'sshd config validation'
 
     foreach ($userName in Get-SshConfigUserNames) {
-        $context = "user=$userName,host=$env:COMPUTERNAME,addr=100.64.0.1,laddr=$TailscaleIp,lport=$Port"
+        $context = Get-SshdConnectionContext -UserName $userName -TailscaleIp $TailscaleIp -Port $Port
         $effective = @(& $sshd -T -f $config -C $context 2>$null)
         Assert-NativeCommandSucceeded "sshd effective config validation for $userName"
 
@@ -2503,19 +2626,62 @@ function Assert-SshdEffectiveConfig {
 }
 
 
+function Get-TailscaleConnectionProfile {
+    param([AllowNull()][string]$TailscaleIp)
+
+    if (-not $TailscaleIp) { return $null }
+    try {
+        $address = Get-NetIPAddress -IPAddress $TailscaleIp -ErrorAction Stop | Select-Object -First 1
+        if ($address) {
+            return Get-NetConnectionProfile -InterfaceIndex $address.InterfaceIndex -ErrorAction Stop |
+                Select-Object -First 1
+        }
+    } catch {}
+    try {
+        return Get-NetConnectionProfile -ErrorAction Stop |
+            Where-Object { $_.InterfaceAlias -like 'Tailscale*' } |
+            Select-Object -First 1
+    } catch {}
+    return $null
+}
+
 function Assert-FirewallProfilesEnabled {
-    $profiles = @(Get-NetFirewallProfile -Profile Domain,Private,Public -ErrorAction Stop)
-    $disabled = @($profiles | Where-Object { -not [bool]$_.Enabled })
-    if ($disabled.Count) {
-        $names = @($disabled | ForEach-Object { $_.Name }) -join ', '
-        throw "Windows Firewall is disabled for profile(s): $names"
+    param([AllowNull()][string]$TailscaleIp)
+
+    $connectionProfile = Get-TailscaleConnectionProfile -TailscaleIp $TailscaleIp
+    if ($connectionProfile) {
+        $firewallProfileName = switch ([string]$connectionProfile.NetworkCategory) {
+            'DomainAuthenticated' { 'Domain' }
+            'Private'            { 'Private' }
+            'Public'             { 'Public' }
+            default              { $null }
+        }
+        if (-not $firewallProfileName) {
+            throw "Unable to map the active Tailscale network profile: $($connectionProfile.NetworkCategory)"
+        }
+        $profile = Get-NetFirewallProfile -Profile $firewallProfileName -ErrorAction Stop
+        if (-not [bool]$profile.Enabled) {
+            throw "Windows Firewall is disabled for the active Tailscale network profile: $firewallProfileName"
+        }
+        Write-Log "Windows Firewall enabled for active Tailscale profile: $firewallProfileName"
+        return
     }
+
+    # If Windows cannot expose a connection profile for the Tailscale adapter,
+    # do not require unused profiles (for example Domain on a standalone PC) to
+    # be enabled.  At minimum, at least one firewall profile must be active.
+    $profiles = @(Get-NetFirewallProfile -Profile Domain,Private,Public -ErrorAction Stop)
+    $enabled = @($profiles | Where-Object { [bool]$_.Enabled })
+    if (-not $enabled.Count) {
+        throw 'Windows Firewall is disabled for all profiles'
+    }
+    Write-Warn 'Could not determine the active Tailscale network profile; at least one Windows Firewall profile is enabled.'
 }
 
 function Assert-SshFirewallReady {
-    param([int]$Port)
+    param([int]$Port, [AllowNull()][string]$TailscaleIp)
 
-    Assert-FirewallProfilesEnabled
+    Assert-FirewallProfilesEnabled -TailscaleIp $TailscaleIp
     $rule = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction Stop
     if ($rule.Enabled -ne 'True' -or $rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Allow') {
         throw 'OpenSSH firewall rule is not an enabled inbound allow rule'
@@ -2533,7 +2699,7 @@ function Assert-SshFirewallReady {
         $expected = (Get-TailscaleFirewallRanges) -join ', '
         throw "OpenSSH firewall rule is not limited to the tailnet ranges ($expected): $($remoteAddresses -join ', ')"
     }
-    $exposureProblems = @(Get-SshFirewallExposureProblems -Port $Port -ManagedRuleName 'OpenSSH-Server-In-TCP')
+    $exposureProblems = @(Get-SshFirewallExposureProblems -Port $Port -ManagedRuleName 'OpenSSH-Server-In-TCP' -TailscaleIp $TailscaleIp)
     if ($exposureProblems.Count -and -not $script:AllowPublicSshExposure) {
         throw "Other firewall rules expose TCP $Port beyond the tailnet: $($exposureProblems -join '; ')"
     }
@@ -2549,7 +2715,7 @@ function Assert-SshServerReady {
     Assert-SshDirectoryAclReady -Path (Split-Path -Parent $authFile)
     Assert-SshdConfigAclReady -Path (Join-Path $env:ProgramData 'ssh\sshd_config')
     Assert-SshdHealthy -Port $Port
-    Assert-SshFirewallReady -Port $Port
+    Assert-SshFirewallReady -Port $Port -TailscaleIp $TailscaleIp
     Assert-SshBanner -Address $TailscaleIp -Port $Port
 
     # sshd listens on both families now, so verify the IPv6 path too when
@@ -2766,13 +2932,111 @@ function Test-FirewallPortFilterCoversPort {
     return $false
 }
 
+function Test-FirewallRuleCanTargetSshd {
+    param(
+        [Parameter(Mandatory)]$Rule,
+        [AllowNull()][string]$SshdPath
+    )
+
+    # Windows 11 exposes package-scoped firewall rules through these rule
+    # properties even when Get-NetFirewallApplicationFilter reports Program=Any.
+    # Such rules cannot grant inbound access to the unpackaged sshd.exe.
+    $packageFamilyName = [string](Get-JsonProperty -Object $Rule -Name 'PackageFamilyName' -Default '')
+    if ($packageFamilyName -and $packageFamilyName -notin @('Any', '*')) { return $false }
+    $policyAppId = [string](Get-JsonProperty -Object $Rule -Name 'PolicyAppId' -Default '')
+    if ($policyAppId -and $policyAppId -notin @('Any', '*')) { return $false }
+    $programAllowsSshd = $false
+    $serviceAllowsSshd = $false
+    try {
+        $applicationFilters = @($Rule | Get-NetFirewallApplicationFilter -ErrorAction Stop)
+        if ($applicationFilters.Count -eq 0) {
+            $programAllowsSshd = $true
+        } else {
+            $programs = @($applicationFilters | ForEach-Object { [string]$_.Program } | Where-Object { $_ })
+            $packages = @($applicationFilters | ForEach-Object { [string]$_.Package } | Where-Object { $_ })
+            $packageScoped = @($packages | Where-Object { $_ -notin @('Any', '*') }).Count -gt 0
+            if ($packageScoped) { return $false }
+            if (-not $programs.Count -or $programs -contains 'Any' -or $programs -contains '*') {
+                $programAllowsSshd = $true
+            } elseif ($SshdPath) {
+                $expected = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($SshdPath))
+                foreach ($program in $programs) {
+                    try {
+                        $actual = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($program))
+                        if ($actual.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) {
+                            $programAllowsSshd = $true
+                            break
+                        }
+                    } catch {}
+                }
+            }
+        }
+    } catch {
+        return $null
+    }
+
+    try {
+        $serviceFilters = @($Rule | Get-NetFirewallServiceFilter -ErrorAction Stop)
+        if ($serviceFilters.Count -eq 0) {
+            $serviceAllowsSshd = $true
+        } else {
+            $services = @($serviceFilters | ForEach-Object { [string]$_.Service } | Where-Object { $_ })
+            if (-not $services.Count -or $services -contains 'Any' -or $services -contains '*' -or $services -contains 'sshd') {
+                $serviceAllowsSshd = $true
+            }
+        }
+    } catch {
+        return $null
+    }
+
+    return ($programAllowsSshd -and $serviceAllowsSshd)
+}
+
+function Test-FirewallLocalAddressScopeSafe {
+    param(
+        [AllowNull()][object[]]$LocalAddresses,
+        [AllowNull()][string]$TailscaleIp
+    )
+
+    $addresses = @($LocalAddresses | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+    if (-not $addresses.Count) { return $false }
+    foreach ($address in $addresses) {
+        if ($address -in @('127.0.0.1', '127.0.0.0/8', '::1')) { continue }
+        if ($TailscaleIp -and $address -ieq $TailscaleIp) { continue }
+        # Tailscale can publish separate IPv4 and IPv6 interface rules. The
+        # IPv6 rule is scoped to the local fd7a:115c:a1e0::/48 address even
+        # when the validated connection address is IPv4.
+        $localIp = ($address -split '/', 2)[0]
+        if ((Test-TailscaleIPv4 -Address $localIp) -or (Test-TailscaleIPv6 -Address $localIp)) { continue }
+        return $false
+    }
+    return $true
+}
+
+function Test-FirewallInterfaceScopeSafe {
+    param(
+        [AllowNull()][object[]]$InterfaceAliases,
+        [AllowNull()][string]$TailscaleInterfaceAlias
+    )
+
+    $aliases = @($InterfaceAliases | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+    if (-not $aliases.Count) { return $false }
+    if ($aliases -contains 'Any' -or $aliases -contains '*') { return $false }
+    if (-not $TailscaleInterfaceAlias) { return $false }
+    return -not [bool]($aliases | Where-Object { $_ -ine $TailscaleInterfaceAlias })
+}
+
 function Get-SshFirewallExposureProblems {
     # Audits every enabled inbound allow rule and reports the ones that expose
     # the SSH port to something wider than the tailnet, so an unrelated rule
     # cannot silently publish the port this script just configured.
-    param([int]$Port, [string]$ManagedRuleName)
+    param([int]$Port, [string]$ManagedRuleName, [AllowNull()][string]$TailscaleIp)
 
     $problems = New-Object System.Collections.Generic.List[string]
+    $sshdPath = Get-SshdExe
+    $tailscaleProfile = Get-TailscaleConnectionProfile -TailscaleIp $TailscaleIp
+    $tailscaleAlias = if ($tailscaleProfile) { [string]$tailscaleProfile.InterfaceAlias } else { $null }
+    $unverified = New-Object System.Collections.Generic.List[string]
     try {
         $rules = @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -ErrorAction Stop)
     } catch {
@@ -2789,12 +3053,28 @@ function Get-SshFirewallExposureProblems {
         }
         if (-not $coversPort) { continue }
 
-        $remoteAddresses = @(
-            $rule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue |
-                ForEach-Object { $_.RemoteAddress }
-        )
+        $addressFilters = @($rule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue)
+        $remoteAddresses = @($addressFilters | ForEach-Object { $_.RemoteAddress })
         if (Test-TailscaleFirewallRange $remoteAddresses) { continue }
+        $localAddresses = @($addressFilters | ForEach-Object { $_.LocalAddress })
+        if (Test-FirewallLocalAddressScopeSafe -LocalAddresses $localAddresses -TailscaleIp $TailscaleIp) { continue }
+
+        $interfaceFilters = @($rule | Get-NetFirewallInterfaceFilter -ErrorAction SilentlyContinue)
+        $interfaceAliases = @($interfaceFilters | ForEach-Object { $_.InterfaceAlias })
+        if (Test-FirewallInterfaceScopeSafe -InterfaceAliases $interfaceAliases -TailscaleInterfaceAlias $tailscaleAlias) { continue }
+
+        $canTargetSshd = Test-FirewallRuleCanTargetSshd -Rule $rule -SshdPath $sshdPath
+        if ($canTargetSshd -eq $false) { continue }
+        if ($null -eq $canTargetSshd) {
+            $unverified.Add("$($rule.DisplayName) [$($rule.Name)]")
+            continue
+        }
         $problems.Add("$($rule.DisplayName) [$($rule.Name)] allows TCP $Port from $(@($remoteAddresses) -join ', ')")
+    }
+    if ($unverified.Count) {
+        $sample = @($unverified | Select-Object -First 5) -join '; '
+        $suffix = if ($unverified.Count -gt 5) { "; and $($unverified.Count - 5) more" } else { '' }
+        Write-Warn "Could not verify program/service scope for $($unverified.Count) firewall rule(s); skipped in the SSH exposure audit: $sample$suffix"
     }
     return @($problems)
 }
@@ -2810,6 +3090,9 @@ function Get-SetupContextLines {
     $lines = New-Object System.Collections.Generic.List[string]
     if ($script:SshTargetUserName) {
         $lines.Add("Built-in Administrator account ($($script:SshTargetUserName)): $script:SshAdministratorState")
+    }
+    if ($script:SkippedSshTargetUsers.Count) {
+        $lines.Add("SSH target accounts skipped as unresolvable: $($script:SkippedSshTargetUsers -join ', ')")
     }
     if ($script:TailscalePrefsReset) {
         $lines.Add('Tailscale: previous tailscale up options were reset (--reset)')
@@ -2836,8 +3119,10 @@ function Invoke-Setup {
     $FailedSteps.Clear()
     $script:AllowPublicSshExposure = [bool]$AllowPublicSshExposure
     $script:ValidatedTailscaleIp = $null
+    $script:SshdConfigPrepared = $false
     $script:OpenSshRestartNeeded = $false
     $script:SshAdministratorState = 'unknown'
+    $script:SkippedSshTargetUsers = @()
     $script:SshFirewallExposureProblems = @()
     $script:TailscalePreservedPrefs = $null
     $script:TailscalePrefsReset = [bool]$ResetPrefs
@@ -2870,7 +3155,7 @@ function Invoke-Setup {
         } else { Write-Err 'SSH server setup failed.' }
         foreach ($failure in $FailedSteps) { Write-Host "    - $failure" -ForegroundColor Yellow }
         $loginLine = $null
-        if ($script:ValidatedTailscaleIp) {
+        if ($script:SshdConfigPrepared -and $script:ValidatedTailscaleIp) {
             try {
                 Assert-SshServerReady -Port $SshPort -TailscaleIp $script:ValidatedTailscaleIp
                 $loginLine = Get-SshLoginText -Port $SshPort -TailscaleIp $script:ValidatedTailscaleIp
